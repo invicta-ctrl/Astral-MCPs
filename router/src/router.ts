@@ -116,7 +116,7 @@ const askedWords = (text: string) => words(SAME.reduce((t, [from, to]) => t.repl
 /** How much a word says about a task: the rarer among the skills, the more. */
 export function weight(word: string) {
   stats();
-  return Math.log(skills.size / (df.get(word) ?? 1));
+  return Math.log(1 + (skills.size + 1) / ((df.get(word) ?? 0) + 1));
 }
 
 let longtail: Set<string> | undefined; // words in the long tail's skill names: topics no routed skill may cover

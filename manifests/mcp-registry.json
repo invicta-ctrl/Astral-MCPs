@@ -1,0 +1,40 @@
+{
+  "schemaVersion": "1.2.0",
+  "ecosystem": "Astral",
+  "runtimeDataRoot": "%LOCALAPPDATA%\\Astral",
+  "servers": [
+    {
+      "id": "astral-bridge",
+      "repoPath": "D:\\Documents\\Projects\\Astral\\bridge",
+      "entry": "server.ts",
+      "runtime": "bun",
+      "transport": ["stdio", "streamable-http"],
+      "httpPort": 8788,
+      "healthUrl": "http://127.0.0.1:8788/health",
+      "scheduledTask": "Astral Bridge",
+      "localAppData": "%LOCALAPPDATA%\\AstralBridge"
+    },
+    {
+      "id": "astral-router",
+      "repoPath": "D:\\Documents\\Projects\\Astral\\mcps\\router",
+      "entry": "server.ts",
+      "runtime": "bun",
+      "transport": ["stdio", "streamable-http"],
+      "httpPort": 8791,
+      "healthUrl": "http://127.0.0.1:8791/health",
+      "scheduledTask": "Astral Router",
+      "localAppData": "%LOCALAPPDATA%\\AstralSuite"
+    },
+    {
+      "id": "astral-cortex",
+      "repoPath": "D:\\Documents\\Projects\\Astral\\mcps\\cortex",
+      "entry": "dist/src/cli.js",
+      "args": ["mcp"],
+      "ipcArgs": ["ipc"],
+      "runtime": "node",
+      "transport": ["stdio", "ipc-stdio"],
+      "localAppData": "%LOCALAPPDATA%\\Astral\\Cortex",
+      "mcpfsCompatible": true
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+# Allowlist: only this project's own files. .env holds the token, and the skill stacks are other people's projects.
+/*
+!/.gitignore
+!/package.json
+!/bun.lock
+!/tsconfig.json
+!/server.ts
+!/server.test.ts
+!/oauth.ts
+!/webhook.ts
+!/packs.json
+!/tool-manifest.json
+!/README.md
+!/src/
+!/scripts/
+!/plugin/
+!/webhook.test.ts
+!/oauth.test.ts
+!/start-remote.ps1
+!/autostart.ps1
+!/update.ps1
+!/custom/

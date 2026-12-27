@@ -1,0 +1,132 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://astral.local/contracts/v1/engram.schema.json",
+  "title": "Astral Cortex Engram",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "engram_id",
+    "schema_version",
+    "created_at",
+    "author_role",
+    "shelf",
+    "source_platform",
+    "title",
+    "content",
+    "redacted",
+    "private",
+    "pasted_mixed",
+    "word_count",
+    "tags",
+    "project_slug",
+    "version_of",
+    "crypto",
+    "synapses"
+  ],
+  "properties": {
+    "engram_id": {
+      "type": "string",
+      "pattern": "^eng_[0-9A-HJKMNP-TV-Z]{26}$"
+    },
+    "schema_version": {
+      "type": "string",
+      "enum": ["1.0.0", "1.1.0"]
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "author_role": {
+      "type": "string",
+      "enum": ["self", "ai", "other"]
+    },
+    "shelf": {
+      "type": "string",
+      "enum": ["kept", "saved"],
+      "description": "kept = explicit captures/notes/research (shown in Memoria 3D spine); saved = auto-ingested chats (searchable, hidden from 3D spine by default)."
+    },
+    "source_platform": {
+      "type": "string",
+      "enum": ["chatgpt", "claude", "gemini", "local", "memoria", "manual", "router", "antigravity"]
+    },
+    "source_app": {
+      "type": ["string", "null"]
+    },
+    "idempotency_key": {
+      "type": ["string", "null"]
+    },
+    "source_conversation_id": {
+      "type": ["string", "null"]
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "content": {
+      "type": ["string", "null"],
+      "description": "Null only when redacted is true."
+    },
+    "redacted": {
+      "type": "boolean"
+    },
+    "private": {
+      "type": "boolean"
+    },
+    "pasted_mixed": {
+      "type": "boolean",
+      "description": "True when a self-authored message exceeds 500 words and may contain pasted third-party content."
+    },
+    "word_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "tags": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 64 }
+    },
+    "project_slug": {
+      "type": ["string", "null"],
+      "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"
+    },
+    "version_of": {
+      "type": ["string", "null"],
+      "pattern": "^eng_[0-9A-HJKMNP-TV-Z]{26}$"
+    },
+    "redaction_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["secrets_scrubbed", "types"],
+      "properties": {
+        "secrets_scrubbed": { "type": "integer", "minimum": 0 },
+        "types": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "crypto": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["salt", "payload_hash", "prev_hash", "envelope_hash"],
+      "properties": {
+        "salt": { "type": ["string", "null"], "minLength": 16 },
+        "payload_hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "prev_hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "envelope_hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "merkle_batch_id": { "type": ["string", "null"] },
+        "ots_proof_path": { "type": ["string", "null"] }
+      }
+    },
+    "synapses": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["target_id", "relation", "weight"],
+        "properties": {
+          "target_id": { "type": "string", "minLength": 1 },
+          "relation": { "type": "string", "enum": ["authored", "provenance", "inferred"] },
+          "weight": { "type": "number", "minimum": 0, "maximum": 1 }
+        }
+      }
+    }
+  }
+}

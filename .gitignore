@@ -1,0 +1,15 @@
+*.log
+*.tmp
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.env
+.env
+.env.*
+cloudflared*.yml
+*.local.json
+*.local.yml
+*.local.yaml
+node_modules/
+dist/
+worktrees/

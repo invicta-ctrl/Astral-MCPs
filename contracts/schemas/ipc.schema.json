@@ -1,0 +1,211 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://astral.local/contracts/v1.2.0/ipc.schema.json",
+  "title": "Astral Cortex <-> Memoria Desktop IPC Envelope (v1.2.0 FROZEN)",
+  "description": "Newline-delimited JSON-RPC 2.0 over child-process stdio (`cortex ipc`) or optional Windows Named Pipe `\\\\.\\pipe\\astral-cortex-ipc`. Zero open localhost TCP ports.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["ipc_version", "request_id", "timestamp", "command", "payload"],
+  "properties": {
+    "ipc_version": { "type": "string", "const": "1.2.0" },
+    "request_id": { "type": "string", "minLength": 1 },
+    "timestamp": { "type": "string", "format": "date-time" },
+    "command": {
+      "type": "string",
+      "enum": [
+        "focus_node",
+        "highlight_path",
+        "filter_author",
+        "filter_time_range",
+        "toggle_reading_off",
+        "stage_proposal",
+        "refresh_graph",
+        "spine_snapshot",
+        "proposal_approve",
+        "proposal_reject"
+      ]
+    },
+    "payload": { "type": "object" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "command": { "const": "focus_node" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/FocusNodePayload" } } }
+    },
+    {
+      "if": { "properties": { "command": { "const": "highlight_path" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/HighlightPathPayload" } } }
+    },
+    {
+      "if": { "properties": { "command": { "const": "filter_author" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/FilterAuthorPayload" } } }
+    },
+    {
+      "if": { "properties": { "command": { "const": "filter_time_range" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/FilterTimeRangePayload" } } }
+    },
+    {
+      "if": { "properties": { "command": { "const": "refresh_graph" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/RefreshGraphPayload" } } }
+    },
+    {
+      "if": { "properties": { "command": { "const": "toggle_reading_off" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/ToggleReadingOffPayload" } } }
+    },
+    {
+      "if": { "properties": { "command": { "const": "spine_snapshot" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SpineSnapshotPayload" } } }
+    },
+    {
+      "if": { "properties": { "command": { "const": "proposal_approve" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/ProposalApprovePayload" } } }
+    },
+    {
+      "if": { "properties": { "command": { "const": "proposal_reject" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/ProposalRejectPayload" } } }
+    }
+  ],
+  "$defs": {
+    "FocusNodePayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["engram_id"],
+      "properties": {
+        "engram_id": { "type": "string", "pattern": "^eng_[0-9A-HJKMNP-TV-Z]{26}$" },
+        "animate": { "type": "boolean", "default": true }
+      }
+    },
+    "HighlightPathPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["engram_ids"],
+      "properties": {
+        "engram_ids": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "pattern": "^eng_[0-9A-HJKMNP-TV-Z]{26}$" }
+        },
+        "relation": { "type": "string", "enum": ["authored", "provenance", "inferred"] }
+      }
+    },
+    "FilterAuthorPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["author_roles"],
+      "properties": {
+        "author_roles": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "enum": ["self", "ai", "other"] }
+        }
+      }
+    },
+    "FilterTimeRangePayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "from": { "type": ["string", "null"], "format": "date-time" },
+        "to": { "type": ["string", "null"], "format": "date-time" }
+      }
+    },
+    "RefreshGraphPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "shelf": { "type": "string", "enum": ["kept", "saved", "all"], "default": "kept" },
+        "reason": { "type": "string", "maxLength": 256 }
+      }
+    },
+    "ToggleReadingOffPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "reading_off": { "type": "boolean" },
+        "writing_off": { "type": "boolean" }
+      }
+    },
+    "SpineSnapshotPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "shelf": { "type": "string", "enum": ["kept", "saved", "all"], "default": "kept" },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }
+      }
+    },
+    "ProposalApprovePayload": {
+      "type": "object",
+      "description": "Owner-only Desktop IPC method. Strictly forbidden in mcp/tools.json.",
+      "additionalProperties": false,
+      "required": ["proposal_id"],
+      "properties": {
+        "proposal_id": { "type": "string", "pattern": "^prop_[0-9A-HJKMNP-TV-Z]{26}$" },
+        "note": { "type": "string", "maxLength": 512 }
+      }
+    },
+    "ProposalRejectPayload": {
+      "type": "object",
+      "description": "Owner-only Desktop IPC method. Strictly forbidden in mcp/tools.json.",
+      "additionalProperties": false,
+      "required": ["proposal_id"],
+      "properties": {
+        "proposal_id": { "type": "string", "pattern": "^prop_[0-9A-HJKMNP-TV-Z]{26}$" },
+        "reason": { "type": "string", "maxLength": 512 }
+      }
+    },
+    "GraphNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["engram_id", "title", "author_role", "created_at", "spine_order", "branch_depth"],
+      "properties": {
+        "engram_id": { "type": "string", "pattern": "^eng_[0-9A-HJKMNP-TV-Z]{26}$" },
+        "title": { "type": "string" },
+        "author_role": { "type": "string", "enum": ["self", "ai", "other"] },
+        "created_at": { "type": "string", "format": "date-time" },
+        "project_slug": { "type": ["string", "null"] },
+        "spine_order": { "type": "integer", "minimum": 0 },
+        "branch_depth": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "GraphEdge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_id", "target_id", "relation", "weight"],
+      "properties": {
+        "source_id": { "type": "string" },
+        "target_id": { "type": "string" },
+        "relation": { "type": "string", "enum": ["authored", "provenance", "inferred"] },
+        "weight": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "SpineSnapshotResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "shelf", "generated_at", "nodes", "edges", "total_nodes", "truncated"],
+      "properties": {
+        "schema_version": { "type": "string", "const": "1.2.0" },
+        "shelf": { "type": "string", "enum": ["kept", "saved", "all"] },
+        "generated_at": { "type": "string", "format": "date-time" },
+        "nodes": { "type": "array", "items": { "$ref": "#/$defs/GraphNode" } },
+        "edges": { "type": "array", "items": { "$ref": "#/$defs/GraphEdge" } },
+        "total_nodes": { "type": "integer", "minimum": 0 },
+        "truncated": { "type": "boolean" }
+      }
+    },
+    "Proposal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["proposal_id", "client_id", "action", "status", "created_at", "payload"],
+      "properties": {
+        "proposal_id": { "type": "string", "pattern": "^prop_[0-9A-HJKMNP-TV-Z]{26}$" },
+        "client_id": { "type": "string", "minLength": 1 },
+        "action": { "type": "string", "enum": ["append_engram", "link_synapse", "update_folio", "redact_engram"] },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "created_at": { "type": "string", "format": "date-time" },
+        "decision_note": { "type": ["string", "null"] },
+        "decided_at": { "type": ["string", "null"], "format": "date-time" },
+        "payload": { "type": "object" }
+      }
+    }
+  }
+}

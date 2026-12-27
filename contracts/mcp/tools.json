@@ -1,0 +1,226 @@
+{
+  "schema_version": "1.2.0",
+  "server_name": "astral-cortex",
+  "owner_only_ipc_forbidden_in_mcp": ["proposal_approve", "proposal_reject"],
+  "kill_switches": {
+    "reading_off": { "behavior": "fail_closed", "error_code": "READING_OFF" },
+    "writing_off": { "behavior": "fail_closed", "error_code": "WRITING_OFF" }
+  },
+  "permission_tiers": ["read", "suggest", "write"],
+  "audit_table": "agent_audit",
+  "tool_groups": {
+    "search_and_retrieve": {
+      "min_tier": "read",
+      "tools": [
+        {
+          "name": "cortex_search",
+          "description": "Zero-AI FTS5 BM25 + optional vector search across non-private, non-redacted Engrams (title 5x, self 1.3x, kept 1.15x).",
+          "mutates_disk": false,
+          "inputSchema": {
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+              "query": { "type": "string", "minLength": 1 },
+              "author_role": { "type": "string", "enum": ["self", "ai", "other"] },
+              "shelf": { "type": "string", "enum": ["kept", "saved", "all"], "default": "all" },
+              "project_slug": { "type": "string" },
+              "from": { "type": "string", "format": "date-time" },
+              "to": { "type": "string", "format": "date-time" },
+              "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+            }
+          }
+        },
+        {
+          "name": "cortex_get_engram",
+          "description": "Retrieve a single non-private, non-redacted Engram by engram_id.",
+          "mutates_disk": false,
+          "inputSchema": {
+            "type": "object",
+            "required": ["engram_id"],
+            "properties": {
+              "engram_id": { "type": "string", "pattern": "^eng_[0-9A-HJKMNP-TV-Z]{26}$" }
+            }
+          }
+        },
+        {
+          "name": "cortex_get_folio",
+          "description": "Retrieve a Living Folio by folio_id or slug.",
+          "mutates_disk": false,
+          "inputSchema": {
+            "type": "object",
+            "required": ["folio_id"],
+            "properties": {
+              "folio_id": { "type": "string", "pattern": "^fol_[a-z0-9][a-z0-9-]{1,63}$" }
+            }
+          }
+        }
+      ]
+    },
+    "graph_and_proofs": {
+      "min_tier": "read",
+      "tools": [
+        {
+          "name": "cortex_graph_neighbors",
+          "description": "Return typed synapse neighbors (authored, provenance, inferred) for an Engram.",
+          "mutates_disk": false,
+          "inputSchema": {
+            "type": "object",
+            "required": ["engram_id"],
+            "properties": {
+              "engram_id": { "type": "string" },
+              "relation": { "type": "string", "enum": ["authored", "provenance", "inferred"] },
+              "depth": { "type": "integer", "minimum": 1, "maximum": 3, "default": 1 }
+            }
+          }
+        },
+        {
+          "name": "cortex_verify_proof",
+          "description": "Verify SHA-256 partition hash chain and Merkle/OpenTimestamps proof for an Engram or partition.",
+          "mutates_disk": false,
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "engram_id": { "type": "string" },
+              "author_role": { "type": "string", "enum": ["self", "ai", "other"] }
+            }
+          }
+        }
+      ]
+    },
+    "memoria_ipc": {
+      "min_tier": "suggest",
+      "tools": [
+        {
+          "name": "cortex_ui_command",
+          "description": "Emit a typed IPC command to Memoria 3D Neural Spine (focus_node, highlight_path, filter_author, filter_time_range, refresh_graph).",
+          "mutates_disk": false,
+          "inputSchema": {
+            "type": "object",
+            "required": ["command", "payload"],
+            "properties": {
+              "command": {
+                "type": "string",
+                "enum": ["focus_node", "highlight_path", "filter_author", "filter_time_range", "refresh_graph"]
+              },
+              "payload": { "type": "object" }
+            }
+          }
+        },
+        {
+          "name": "cortex_spine_snapshot",
+          "description": "Return the current chronological neural spine nodes and typed synapse edges for Memoria 3D rendering (defaults to shelf='kept').",
+          "mutates_disk": false,
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "shelf": { "type": "string", "enum": ["kept", "saved", "all"], "default": "kept" },
+              "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }
+            }
+          },
+          "responseSchemaRef": "../schemas/ipc.schema.json#/$defs/SpineSnapshotResponse"
+        }
+      ]
+    },
+    "hitl_gated_writes": {
+      "min_tier": "write",
+      "tools": [
+        {
+          "name": "cortex_save_research",
+          "description": "Scenario A: Atomically scrub secrets, split user_prompt (self) and research_body+sources (ai) with provenance synapse onto shelf='kept', index in FTS5, mark matching Folios stale, and stage a cited HITL Folio update Proposal.",
+          "mutates_disk": true,
+          "append_only": true,
+          "inputSchema": {
+            "type": "object",
+            "required": ["user_prompt", "title", "research_body", "sources", "source_app", "idempotency_key"],
+            "properties": {
+              "user_prompt": { "type": "string", "minLength": 1 },
+              "title": { "type": "string", "minLength": 1 },
+              "research_body": { "type": "string", "minLength": 1 },
+              "sources": { "type": "array", "items": { "type": "string" } },
+              "project_slug": { "type": "string" },
+              "tags": { "type": "array", "items": { "type": "string" } },
+              "source_app": { "type": "string", "minLength": 1 },
+              "idempotency_key": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        {
+          "name": "cortex_ingest_session",
+          "description": "Scenario B: Idempotently ingest session turns by (session_id, turn_index, content_hash), scrub secrets, partition strictly by author_role onto shelf='saved', and index immediately in FTS5.",
+          "mutates_disk": true,
+          "append_only": true,
+          "inputSchema": {
+            "type": "object",
+            "required": ["session_id", "source_app", "turns"],
+            "properties": {
+              "session_id": { "type": "string", "minLength": 1 },
+              "source_app": { "type": "string", "minLength": 1 },
+              "project_slug": { "type": "string" },
+              "turns": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["turn_index", "author_role", "content", "occurred_at"],
+                  "properties": {
+                    "turn_index": { "type": "integer", "minimum": 0 },
+                    "author_role": { "type": "string", "enum": ["self", "ai", "other"] },
+                    "content": { "type": "string", "minLength": 1 },
+                    "occurred_at": { "type": "string", "format": "date-time" }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "cortex_propose_engram",
+          "description": "Stage a new Engram Proposal for HITL owner approval. Never writes directly to the ledger.",
+          "mutates_disk": false,
+          "inputSchema": {
+            "type": "object",
+            "required": ["title", "content", "author_role"],
+            "properties": {
+              "title": { "type": "string", "minLength": 1 },
+              "content": { "type": "string", "minLength": 1 },
+              "author_role": { "type": "string", "enum": ["self", "ai", "other"] },
+              "project_slug": { "type": "string" },
+              "tags": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        },
+        {
+          "name": "cortex_propose_folio_update",
+          "description": "Stage a Living Folio update Proposal with verified inline citations for HITL owner approval.",
+          "mutates_disk": false,
+          "inputSchema": {
+            "type": "object",
+            "required": ["folio_id", "sections"],
+            "properties": {
+              "folio_id": { "type": "string", "pattern": "^fol_[a-z0-9][a-z0-9-]{1,63}$" },
+              "sections": { "type": "array" }
+            }
+          }
+        },
+        {
+          "name": "cortex_list_proposals",
+          "description": "List staged HITL Proposals awaiting owner review.",
+          "mutates_disk": false,
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "status": { "type": "string", "enum": ["pending", "approved", "rejected"], "default": "pending" }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "resources": [
+    { "uri": "cortex://status", "mimeType": "application/json", "description": "Cortex health, mode, counts, and kill-switch state." },
+    { "uri": "cortex://engrams", "mimeType": "application/json", "description": "Index of non-private, non-redacted Engrams." },
+    { "uri": "cortex://engram/{id}", "mimeType": "application/json", "description": "Single Engram JSON record." },
+    { "uri": "cortex://folios", "mimeType": "application/json", "description": "Index of Living Folios." },
+    { "uri": "cortex://folio/{slug}", "mimeType": "text/markdown", "description": "Rendered Markdown of a Living Folio." },
+    { "uri": "cortex://graph/spine", "mimeType": "application/json", "description": "Chronological spine snapshot for Memoria & mcpfs clients." }
+  ]
+}

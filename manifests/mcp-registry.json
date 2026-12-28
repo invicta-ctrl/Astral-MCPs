@@ -1,0 +1,48 @@
+{
+  "schemaVersion": "1.2.0",
+  "ecosystem": "Astral",
+  "role": "indexed-catalog-and-registry-control-layer",
+  "contractsPath": "${ASTRAL_ROOT}/contracts/CORTEX_CONTRACT.md",
+  "runtimeDataRoot": "%LOCALAPPDATA%\\Astral",
+  "servers": [
+    {
+      "id": "astral-bridge",
+      "repo": "invicta-ctrl/Astral-Bridge",
+      "visibility": "private",
+      "repoPath": "${ASTRAL_ROOT}/bridge",
+      "entry": "server.ts",
+      "runtime": "bun",
+      "transport": ["stdio", "streamable-http"],
+      "httpPort": 8788,
+      "healthUrl": "http://127.0.0.1:8788/health",
+      "scheduledTask": "Astral Bridge",
+      "localAppData": "%LOCALAPPDATA%\\AstralBridge"
+    },
+    {
+      "id": "astral-router",
+      "repo": "invicta-ctrl/Astral-Router",
+      "visibility": "public",
+      "repoPath": "${ASTRAL_ROOT}/router",
+      "entry": "server.ts",
+      "runtime": "bun",
+      "transport": ["stdio", "streamable-http"],
+      "httpPort": 8791,
+      "healthUrl": "http://127.0.0.1:8791/health",
+      "scheduledTask": "Astral Router",
+      "localAppData": "%LOCALAPPDATA%\\AstralSuite"
+    },
+    {
+      "id": "astral-cortex",
+      "repo": "invicta-ctrl/Astral-Cortex",
+      "visibility": "public",
+      "repoPath": "${ASTRAL_ROOT}/cortex",
+      "entry": "dist/src/cli.js",
+      "args": ["mcp"],
+      "ipcArgs": ["ipc"],
+      "runtime": "node",
+      "transport": ["stdio", "ipc-stdio"],
+      "localAppData": "%LOCALAPPDATA%\\Astral\\Cortex",
+      "mcpfsCompatible": true
+    }
+  ]
+}

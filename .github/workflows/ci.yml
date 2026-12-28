@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  registry-and-security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate mcp-registry.json & catalog-only boundary
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const assert = require("node:assert/strict");
+            const reg = JSON.parse(fs.readFileSync("manifests/mcp-registry.json", "utf8"));
+            assert.equal(reg.schemaVersion, "1.2.0");
+            assert.ok(Array.isArray(reg.servers) && reg.servers.length >= 3);
+            for (const s of reg.servers) {
+              assert.ok(s.id && s.repoPath && s.entry && s.runtime, "Incomplete server entry");
+            }
+            for (const dir of ["router", "cortex", "contracts", "bridge"]) {
+              assert.equal(fs.existsSync(dir), false, `Catalog repo must not duplicate ${dir}/ source tree`);
+            }
+            console.log("PASS: mcp-registry.json valid & catalog-only boundary intact");
+          '
+
+      - name: Parse-check PowerShell scripts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($f in Get-ChildItem -Path scripts -Filter '*.ps1') {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$($f.Name): $($_.Message)" }
+              exit 1
+            }
+            Write-Output "VALID PS1: $($f.Name)"
+          }
+
+      - name: Tracked-file secret, PII & forbidden-path audit
+        run: |
+          set -euo pipefail
+          BAD_FILES=$(git ls-files | grep -E '^(bridge|router|cortex|contracts)/|(^|/)\.env|\.env$|cloudflared.*\.yml$|\.sqlite' || true)
+          if [ -n "$BAD_FILES" ]; then echo "FAIL: $BAD_FILES"; exit 1; fi
+          BAD_CONTENT=$(git grep -n -E '[A-Za-z]:[/\\]Users[/\\][A-Za-z0-9._-]+|gh[pousr]_[A-Za-z0-9]{20}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{32,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json' -- ':!.github/workflows/ci.yml' || true)
+          if [ -n "$BAD_CONTENT" ]; then echo "FAIL: $BAD_CONTENT"; exit 1; fi
+          echo "PASS: 0 forbidden files, 0 secret/PII matches"
+
+      - name: Lint GitHub Actions workflows with zizmor
+        run: |
+          python3 -m pip install --quiet --user zizmor==1.5.2
+          ~/.local/bin/zizmor --persona=regular .github/workflows/

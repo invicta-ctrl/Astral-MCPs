@@ -104,6 +104,36 @@ if (Test-Path $aiSessionsGit) {
   Write-Host "[OK] Zero .git inside ai-sessions/"
 }
 
+# Check configured always-on Cloudflare Workers (derived from local .env / watchdog.env; zero hardcoded domains)
+$cloudHealthUrls = @()
+foreach ($cfgPath in @(
+  (Join-Path $astralRoot 'bridge\.env'),
+  (Join-Path $astralRoot 'router\.env'),
+  (Join-Path $astralRoot 'ai-sessions\state\watchdog.env')
+)) {
+  if (Test-Path $cfgPath) {
+    foreach ($line in Get-Content $cfgPath) {
+      if ($line -match '^\s*(ASTRAL_ROUTER_PUBLIC_HOST|HUB_PUBLIC_HOST)\s*=\s*(\S+)\s*$') {
+        $cloudHealthUrls += "https://$($Matches[2].Trim('"').Trim("'"))/health"
+      } elseif ($line -match '^\s*(ASTRAL_CORTEX_CLOUD_URL|ASTRAL_ROUTER_CLOUD_URL)\s*=\s*(\S+)\s*$') {
+        $cloudHealthUrls += "$($Matches[2].Trim('"').Trim("'").TrimEnd('/'))/health"
+      }
+    }
+  }
+}
+foreach ($cw in ($cloudHealthUrls | Sort-Object -Unique)) {
+  try {
+    $resp = Invoke-WebRequest -UseBasicParsing -Uri $cw -TimeoutSec 6
+    if ($resp.StatusCode -eq 200) {
+      Write-Host "[OK] Cloud Worker $cw -> HTTP 200"
+    } else {
+      $failures += "Cloud Worker $cw returned HTTP $($resp.StatusCode)"
+    }
+  } catch {
+    $failures += "Cloud Worker $cw check failed: $($_.Exception.Message)"
+  }
+}
+
 Write-Host "=== 3. Public-Repo Tracked-File Safety Audit ==="
 $forbiddenPathRe = '(^|/)(ai-sessions/|ingest-cursors\.json|cloudflared.*\.yml|\.env(\.|$))|\.(jsonl|bak-[0-9T-]+)$'
 $forbiddenPatterns = @('[A-Za-z]:\\Users\\(?!<user>|example|runner|test)[A-Za-z0-9._-]+')

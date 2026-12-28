@@ -104,9 +104,16 @@ if ($currentHome.TrimEnd('\').ToLowerInvariant() -ne $cortexHomeTarget.TrimEnd('
 
 # 4. Register zero-flash hidden Windows Scheduled Tasks via wscript.exe + run-hidden.vbs
 $nodeExe = (Get-Command node -ErrorAction Stop).Source
+$bunCmd = Get-Command bun -ErrorAction SilentlyContinue
+$bunExe = if ($bunCmd) { $bunCmd.Source } else { $null }
+$routerSyncScript = Join-Path $astralRoot 'router\scripts\sync-cloud.ts'
 $wscriptExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
 $runHiddenVbs = Join-Path $PSScriptRoot 'run-hidden.vbs'
-$psCommand = "`$ErrorActionPreference = 'Stop'; & '$nodeExe' '$cortexCli' ingest-watch --source all --once; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; & '$nodeExe' '$cortexCli' digest; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }"
+$cloudSyncSnippet = "try { & '$nodeExe' '$cortexCli' sync-cloud | Out-Null } catch {};"
+if ($bunExe -and (Test-Path $routerSyncScript)) {
+  $cloudSyncSnippet += " try { & '$bunExe' '$routerSyncScript' | Out-Null } catch {};"
+}
+$psCommand = "`$ErrorActionPreference = 'Stop'; & '$nodeExe' '$cortexCli' ingest-watch --source all --once; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; & '$nodeExe' '$cortexCli' digest; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; $cloudSyncSnippet"
 $encodedCmd = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psCommand))
 
 if ($Apply) {

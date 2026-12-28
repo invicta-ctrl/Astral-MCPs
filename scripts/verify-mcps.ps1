@@ -48,13 +48,45 @@ $rows = foreach ($srv in $registry.servers) {
 }
 $rows | Format-Table -AutoSize
 
-Write-Host "=== 2. Scheduled Task, Manifest & ai-sessions Checks ==="
+Write-Host "=== 2. Scheduled Tasks, Audit, Telemetry & ai-sessions Checks ==="
 $watchTask = Get-ScheduledTask -TaskName 'Astral Cortex Ingest Watch' -ErrorAction SilentlyContinue
 if ($watchTask) {
   $info = Get-ScheduledTaskInfo -TaskName 'Astral Cortex Ingest Watch'
   Write-Host "[OK] Task 'Astral Cortex Ingest Watch': State=$($watchTask.State), LastResult=$($info.LastTaskResult)"
 } else {
   Write-Host "[WARN] Task 'Astral Cortex Ingest Watch' not registered yet"
+}
+
+$wdTask = Get-ScheduledTask -TaskName 'Astral Telemetry Watchdog' -ErrorAction SilentlyContinue
+if ($wdTask) {
+  $wdInfo = Get-ScheduledTaskInfo -TaskName 'Astral Telemetry Watchdog'
+  Write-Host "[OK] Task 'Astral Telemetry Watchdog': State=$($wdTask.State), LastResult=$($wdInfo.LastTaskResult)"
+} else {
+  $failures += "Task 'Astral Telemetry Watchdog' is not registered"
+}
+
+$cortexCliPath = Join-Path $astralRoot 'cortex\dist\src\cli.js'
+if (Test-Path $cortexCliPath) {
+  $auditRaw = & node $cortexCliPath audit
+  if ($LASTEXITCODE -ne 0) {
+    $failures += "cortex audit reported issues"
+  } else {
+    $auditObj = $auditRaw | ConvertFrom-Json
+    Write-Host "[OK] cortex audit: accuracy_ok=$($auditObj.accuracy_ok), tracked=$($auditObj.files_tracked), subagents=$($auditObj.subagents_tracked), issues=$($auditObj.issues.Count)"
+  }
+}
+
+$telemetryLatest = Join-Path $astralRoot 'ai-sessions\state\telemetry-latest.json'
+if (Test-Path $telemetryLatest) {
+  $tItem = Get-Item $telemetryLatest
+  $ageMin = [math]::Round(((Get-Date) - $tItem.LastWriteTime).TotalMinutes, 1)
+  if ($ageMin -gt 5) {
+    $failures += "telemetry-latest.json is stale (${ageMin}m old)"
+  } else {
+    Write-Host "[OK] telemetry-latest.json fresh (age=${ageMin}m, size=$($tItem.Length) bytes)"
+  }
+} else {
+  $failures += "ai-sessions/state/telemetry-latest.json is missing"
 }
 
 $manifestPath = Join-Path $astralRoot 'router\tool-manifest.json'

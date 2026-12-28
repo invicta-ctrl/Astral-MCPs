@@ -30,7 +30,9 @@ $digestsDir = Join-Path $aiSessionsDir 'digests'
 $archiveDir = Join-Path $aiSessionsDir 'archive'
 $cortexCli = Join-Path $astralRoot 'cortex\dist\src\cli.js'
 $routerSetup = Join-Path $astralRoot 'router\plugin\setup.mjs'
+$watchdogScript = Join-Path $PSScriptRoot 'astral-watchdog.mjs'
 $taskName = 'Astral Cortex Ingest Watch'
+$watchdogTaskName = 'Astral Telemetry Watchdog'
 
 Write-Host "=== Astral AI Sessions Setup ($(if ($Apply) { 'APPLY' } else { 'DRY-RUN' })) ==="
 
@@ -53,11 +55,24 @@ $readmeContent = @"
 This folder holds local-only runtime data outside all Git repositories and cloud-synced drives:
 
 - ``cortex-home/`` — Astral Cortex append-only cryptographic ledger and OpenTimestamps proofs.
-- ``state/`` — Incremental ingest cursors (``ingest-cursors.json``), rotated ``ingest-watch.log``, and single-instance lock.
+- ``state/`` — Incremental ingest cursors (``ingest-cursors.json``), rotated ``ingest-watch.log``, ``telemetry-latest.json``, ``telemetry.jsonl``, and optional local-only ``watchdog.env``.
 - ``digests/`` — Zero-LLM deterministic Markdown/JSON rollups (``< 2 KB`` each).
 - ``archive/`` — Reserved cold folder for optional rotated raw archives.
 
+## Optional Local Watchdog Config (``state/watchdog.env``)
+Never commit ``watchdog.env`` to Git. Copy ``state/watchdog.env.example`` to ``state/watchdog.env`` to enable:
+- ``MEMORIA_WORKER_URL`` — Memoria Worker base URL for ``POST /api/desktop/telemetry``
+- ``ASTRAL_TELEMETRY_TOKEN`` — Shared ``X-Telemetry-Token`` header for Memoria telemetry push
+- ``ASTRAL_ALERT_WEBHOOK_URL`` — Optional webhook URL for outage/recovery transition alerts
+
 > **WARNING:** Never initialize Git here, never commit raw transcripts or cursors, and never move this folder into a cloud-synced drive. The SQLite index stays under ``%LOCALAPPDATA%\Astral\Cortex\index\``.
+"@
+
+$watchdogEnvExample = @"
+# Optional local-only config for Astral Telemetry Watchdog (never commit)
+# MEMORIA_WORKER_URL=https://memoria.example.workers.dev
+# ASTRAL_TELEMETRY_TOKEN=replace-with-shared-telemetry-token
+# ASTRAL_ALERT_WEBHOOK_URL=https://hooks.example.com/astral-alerts
 "@
 
 if ($Apply) {
@@ -65,9 +80,10 @@ if ($Apply) {
     New-Item -ItemType Directory -Force -Path $d | Out-Null
   }
   Set-Content -Path $readmePath -Value $readmeContent -Encoding UTF8
-  Write-Host "[OK] Created $aiSessionsDir\{state,digests,archive} and README.md"
+  Set-Content -Path (Join-Path $stateDir 'watchdog.env.example') -Value $watchdogEnvExample -Encoding UTF8
+  Write-Host "[OK] Created $aiSessionsDir\{state,digests,archive}, README.md, and watchdog.env.example"
 } else {
-  Write-Host "[DRY-RUN] Would create $aiSessionsDir\{state,digests,archive} and README.md"
+  Write-Host "[DRY-RUN] Would create $aiSessionsDir\{state,digests,archive}, README.md, and watchdog.env.example"
 }
 
 # 3. Relocate Cortex home safely if not already moved
@@ -97,8 +113,18 @@ if ($Apply) {
   $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -Hidden
   Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Description 'Zero-token incremental AI session ingestion and digest rollup for Astral Cortex.' -Force | Out-Null
   Write-Host "[OK] Registered hidden Scheduled Task: $taskName (every 15 min)"
+
+  # 4b. Register hidden Windows Scheduled Task: Astral Telemetry Watchdog (every 1 min)
+  $wdPsCommand = "`$ErrorActionPreference = 'Stop'; & '$nodeExe' '$watchdogScript' --once; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }"
+  $wdEncoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wdPsCommand))
+  $wdAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand $wdEncoded"
+  $wdTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)
+  $wdSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -Hidden
+  Register-ScheduledTask -TaskName $watchdogTaskName -Action $wdAction -Trigger $wdTrigger -Settings $wdSettings -Description 'Zero-token 60s health watchdog, auto-restart self-heal, and Memoria Core telemetry push.' -Force | Out-Null
+  Write-Host "[OK] Registered hidden Scheduled Task: $watchdogTaskName (every 1 min)"
 } else {
   Write-Host "[DRY-RUN] Would register hidden Scheduled Task: $taskName (every 15 min)"
+  Write-Host "[DRY-RUN] Would register hidden Scheduled Task: $watchdogTaskName (every 1 min)"
 }
 
 # 5. Wire Router hooks + Claude retention safely

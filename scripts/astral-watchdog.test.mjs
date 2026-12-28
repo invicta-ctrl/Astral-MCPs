@@ -18,6 +18,7 @@ describe("Astral Telemetry Watchdog", () => {
         nowMs,
         stateDir: dir,
         node: "test-node",
+        restartCooldownMs: 0,
         envCfg: {
           MEMORIA_WORKER_URL: "https://memoria.example",
           ASTRAL_TELEMETRY_TOKEN: "tok_test_123",
@@ -100,6 +101,14 @@ describe("Astral Telemetry Watchdog", () => {
       const latest = JSON.parse(latestRaw);
       assert.equal(latest.schema_version, "1.0.0");
       assert.equal(latest.services.ingest.subagents_tracked, 2);
+
+      // 7. Windows SCHED_S_TASK_RUNNING (267009) must NOT trigger a false ingest restart
+      const runningPass = await runWatchdogPass({
+        ...baseOpts(t0 + 11 * 60_000),
+        inspectTask: () => ({ state: "Running", last_result: 267009, last_run: new Date(t0 + 11 * 60_000).toISOString() }),
+      });
+      assert.equal(runningPass.snapshot.services.ingest.status, "up");
+      assert.equal(restarts.length, 5, "Must not restart a currently running ingest task (267009)");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -12,6 +12,7 @@ const ASTRAL_ROOT = resolve(process.env.ASTRAL_ROOT ?? resolve(__dirname, "..", 
 const DEFAULT_AI_SESSIONS = resolve(process.env.ASTRAL_AI_SESSIONS_DIR ?? join(ASTRAL_ROOT, "ai-sessions"));
 const MAX_JSONL_BYTES = 1024 * 1024; // 1 MB
 const MAX_RESTARTS_PER_HOUR = 5;
+const RESTART_COOLDOWN_MS = 180 * 1000; // Allow slow warmups (e.g. REA bundle hashing + cloudflared) to finish
 const AUDIT_INTERVAL_MS = 15 * 60 * 1000;
 const INGEST_STALE_MS = 45 * 60 * 1000;
 const LOCK_STALE_MS = 5 * 60 * 1000;
@@ -73,7 +74,7 @@ export function releaseWatchdogLock(lockPath) {
 async function defaultHttpProbe(url, expectedName) {
   const started = performance.now();
   try {
-    const resp = await fetch(url, { signal: AbortSignal.timeout(4000) });
+    const resp = await fetch(url, { signal: AbortSignal.timeout(8000) });
     const latency = Math.round(performance.now() - started);
     if (!resp.ok) {
       return { up: false, status_code: resp.status, latency_ms: latency, reason: `HTTP ${resp.status}` };
@@ -116,7 +117,20 @@ function defaultInspectTask(taskName) {
 }
 
 function defaultRestartTask(taskName) {
-  const ps = `Stop-ScheduledTask -TaskName '${taskName}' -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1; Start-ScheduledTask -TaskName '${taskName}'`;
+  let cleanup = "";
+  if (taskName === "Astral Bridge" || taskName === "Astral Router") {
+    const sub = taskName === "Astral Bridge" ? "bridge" : "router";
+    const rootEsc = join(ASTRAL_ROOT, sub).replace(/'/g, "''");
+    cleanup = `
+      Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like '*${rootEsc}*cloudflared-*.yml*' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue };
+      Get-CimInstance Win32_Process -Filter "Name='bun.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like '*${rootEsc}*server.ts*--http*' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue };
+    `;
+  }
+  const ps = `Stop-ScheduledTask -TaskName '${taskName}' -ErrorAction SilentlyContinue; ${cleanup} Start-Sleep -Seconds 1; Start-ScheduledTask -TaskName '${taskName}'`;
   spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], {
     encoding: "utf8",
     timeout: 15_000,
@@ -275,9 +289,14 @@ export async function runWatchdogPass(opts = {}) {
         }
         svcState.status = "down";
 
-        // Attempt auto-restart (capped at MAX_RESTARTS_PER_HOUR)
-        if (svcState.restarts.length < MAX_RESTARTS_PER_HOUR) {
+        // Attempt auto-restart (capped at MAX_RESTARTS_PER_HOUR, with post-restart warmup cooldown)
+        const cooldownMs = opts.restartCooldownMs ?? RESTART_COOLDOWN_MS;
+        const inCooldown = svcState.last_restart_ms && (nowMs - svcState.last_restart_ms) < cooldownMs;
+        if (inCooldown) {
+          // Still warming up from a recent restart; do not kill mid-warmup
+        } else if (svcState.restarts.length < MAX_RESTARTS_PER_HOUR) {
           svcState.restarts.push(nowMs);
+          svcState.last_restart_ms = nowMs;
           recordIncident(key, "warn", `Auto-restarting ${taskName} (${svcState.restarts.length}/${MAX_RESTARTS_PER_HOUR} this hour)`);
           restartTask(taskName);
           for (let i = 0; i < 15; i++) {
@@ -329,9 +348,14 @@ export async function runWatchdogPass(opts = {}) {
   const cortexStatus = runCortex(["status"]);
   const ingestTask = inspectTask("Astral Cortex Ingest Watch");
   const lastRunMs = ingestTask?.last_run ? Date.parse(ingestTask.last_run) : 0;
+  // Windows Task Scheduler codes: 0 = success, 267009 (0x41301) = currently running, 267011 (0x41303) = not yet run
+  const isBenignTaskCode = ingestTask?.last_result === 0 || ingestTask?.last_result === 267009 || ingestTask?.last_result === 267011;
+  const isIngestRunning = String(ingestTask?.state || "").toLowerCase() === "running" || ingestTask?.last_result === 267009;
   const ingestTaskBad =
-    (typeof ingestTask?.last_result === "number" && ingestTask.last_result !== 0)
-    || (lastRunMs > 0 && nowMs - lastRunMs > INGEST_STALE_MS);
+    !isIngestRunning && (
+      (typeof ingestTask?.last_result === "number" && !isBenignTaskCode)
+      || (lastRunMs > 0 && nowMs - lastRunMs > INGEST_STALE_MS)
+    );
 
   if (ingestTaskBad) {
     recordIncident("ingest", "warn", "Astral Cortex Ingest Watch stale or non-zero; triggering catch-up");

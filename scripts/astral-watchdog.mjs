@@ -47,16 +47,19 @@ export function acquireWatchdogLock(lockPath) {
   mkdirSync(dirname(lockPath), { recursive: true });
   if (existsSync(lockPath)) {
     try {
-      const st = statSync(lockPath);
-      let dead = Date.now() - st.mtimeMs >= LOCK_STALE_MS;
-      if (!dead) {
-        const parsed = JSON.parse(readFileSync(lockPath, "utf8"));
-        dead = typeof parsed.pid !== "number" || !isPidAlive(parsed.pid);
+      const parsed = JSON.parse(readFileSync(lockPath, "utf8"));
+      if (typeof parsed?.pid === "number" && isPidAlive(parsed.pid)) {
+        return false;
       }
-      if (!dead) return false;
       rmSync(lockPath, { force: true });
     } catch {
-      return false;
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs < LOCK_STALE_MS) return false;
+        rmSync(lockPath, { force: true });
+      } catch {
+        return false;
+      }
     }
   }
   try {
@@ -344,9 +347,25 @@ export async function runWatchdogPass(opts = {}) {
     routerEnv.ASTRAL_ROUTER_PUBLIC_HOST || null,
   );
 
-  // Cortex status & periodic (15-min) audit
-  const cortexStatus = runCortex(["status"]);
-  const ingestTask = inspectTask("Astral Cortex Ingest Watch");
+  // Cortex status, Scheduled Task inspection & audit run on 15-min cadence (or first run / unhealthy)
+  // so 60-second ticks perform ONLY lightweight in-process HTTP fetch() probes (0 child processes).
+  const needPeriodicCheck =
+    !state.last_audit
+    || !state.last_cortex_status
+    || Boolean(state.last_ingest_bad)
+    || nowMs - (state.last_audit_ms ?? 0) >= AUDIT_INTERVAL_MS
+    || Boolean(opts.forceSubprocessCheck)
+    || Boolean(opts.inspectTask);
+
+  const cortexStatus = needPeriodicCheck ? runCortex(["status"]) : state.last_cortex_status;
+  if (needPeriodicCheck && cortexStatus) {
+    state.last_cortex_status = cortexStatus;
+  }
+
+  const ingestTask = needPeriodicCheck ? inspectTask("Astral Cortex Ingest Watch") : (state.last_ingest_task ?? {});
+  if (needPeriodicCheck) {
+    state.last_ingest_task = ingestTask;
+  }
   const lastRunMs = ingestTask?.last_run ? Date.parse(ingestTask.last_run) : 0;
   // Windows Task Scheduler codes: 0 = success, 267009 (0x41301) = currently running, 267011 (0x41303) = not yet run
   const isBenignTaskCode = ingestTask?.last_result === 0 || ingestTask?.last_result === 267009 || ingestTask?.last_result === 267011;
@@ -356,8 +375,9 @@ export async function runWatchdogPass(opts = {}) {
       (typeof ingestTask?.last_result === "number" && !isBenignTaskCode)
       || (lastRunMs > 0 && nowMs - lastRunMs > INGEST_STALE_MS)
     );
+  state.last_ingest_bad = ingestTaskBad;
 
-  if (ingestTaskBad) {
+  if (needPeriodicCheck && ingestTaskBad) {
     recordIncident("ingest", "warn", "Astral Cortex Ingest Watch stale or non-zero; triggering catch-up");
     restartTask("Astral Cortex Ingest Watch");
   }
@@ -469,14 +489,31 @@ if (isMain) {
   const args = process.argv.slice(2);
   const stateDirIdx = args.indexOf("--state-dir");
   const stateDir = stateDirIdx >= 0 && args[stateDirIdx + 1] ? resolve(args[stateDirIdx + 1]) : join(DEFAULT_AI_SESSIONS, "state");
+  const isDaemon = args.includes("--daemon");
+  const intervalIdx = args.indexOf("--interval");
+  const intervalSec = Math.max(15, Number(intervalIdx >= 0 && args[intervalIdx + 1] ? args[intervalIdx + 1] : 60) || 60);
   const lockPath = join(stateDir, "watchdog.lock");
   if (!acquireWatchdogLock(lockPath)) {
     process.exit(0);
   }
+  const cleanup = () => releaseWatchdogLock(lockPath);
+  process.on("SIGINT", () => { cleanup(); process.exit(0); });
+  process.on("SIGTERM", () => { cleanup(); process.exit(0); });
   try {
-    const res = await runWatchdogPass({ stateDir });
-    console.log(JSON.stringify(res.snapshot, null, 2));
+    if (isDaemon) {
+      while (true) {
+        try {
+          await runWatchdogPass({ stateDir });
+        } catch {
+          // Never crash the resident watchdog loop on transient errors
+        }
+        await new Promise((r) => setTimeout(r, intervalSec * 1000));
+      }
+    } else {
+      const res = await runWatchdogPass({ stateDir });
+      console.log(JSON.stringify(res.snapshot, null, 2));
+    }
   } finally {
-    releaseWatchdogLock(lockPath);
+    cleanup();
   }
 }

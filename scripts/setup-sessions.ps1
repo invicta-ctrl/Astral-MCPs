@@ -102,29 +102,50 @@ if ($currentHome.TrimEnd('\').ToLowerInvariant() -ne $cortexHomeTarget.TrimEnd('
   Write-Host "[OK] Cortex home already at $cortexHomeTarget"
 }
 
-# 4. Register hidden Windows Scheduled Task (every 15 min)
+# 4. Register zero-flash hidden Windows Scheduled Tasks via wscript.exe + run-hidden.vbs
 $nodeExe = (Get-Command node -ErrorAction Stop).Source
+$wscriptExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
+$runHiddenVbs = Join-Path $PSScriptRoot 'run-hidden.vbs'
 $psCommand = "`$ErrorActionPreference = 'Stop'; & '$nodeExe' '$cortexCli' ingest-watch --source all --once; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }; & '$nodeExe' '$cortexCli' digest; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }"
 $encodedCmd = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psCommand))
 
 if ($Apply) {
-  $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand $encodedCmd"
+  $action = New-ScheduledTaskAction -Execute $wscriptExe -Argument "//B //NoLogo `"$runHiddenVbs`" powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand $encodedCmd"
   $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 15) -RepetitionDuration (New-TimeSpan -Days 3650)
-  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -Hidden
+  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -MultipleInstances IgnoreNew -Hidden
   Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Description 'Zero-token incremental AI session ingestion and digest rollup for Astral Cortex.' -Force | Out-Null
-  Write-Host "[OK] Registered hidden Scheduled Task: $taskName (every 15 min)"
+  Write-Host "[OK] Registered zero-flash Scheduled Task: $taskName (every 15 min)"
 
-  # 4b. Register hidden Windows Scheduled Task: Astral Telemetry Watchdog (every 1 min)
-  $wdPsCommand = "`$ErrorActionPreference = 'Stop'; & '$nodeExe' '$watchdogScript' --once; if (`$LASTEXITCODE -ne 0) { exit `$LASTEXITCODE }"
-  $wdEncoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wdPsCommand))
-  $wdAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand $wdEncoded"
-  $wdTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)
-  $wdSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -Hidden
-  Register-ScheduledTask -TaskName $watchdogTaskName -Action $wdAction -Trigger $wdTrigger -Settings $wdSettings -Description 'Zero-token 60s health watchdog, auto-restart self-heal, and Memoria Core telemetry push.' -Force | Out-Null
-  Write-Host "[OK] Registered hidden Scheduled Task: $watchdogTaskName (every 1 min)"
+  # 4b. Register resident silent Astral Telemetry Watchdog daemon (0 console flashes, 0 per-minute process spawns)
+  Stop-ScheduledTask -TaskName $watchdogTaskName -ErrorAction SilentlyContinue
+  $wdAction = New-ScheduledTaskAction -Execute $wscriptExe -Argument "//B //NoLogo `"$runHiddenVbs`" `"$nodeExe`" `"$watchdogScript`" --daemon --interval 60"
+  $wdLogonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+  $wdKeepaliveTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 15) -RepetitionDuration (New-TimeSpan -Days 3650)
+  $wdSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -Hidden
+  Register-ScheduledTask -TaskName $watchdogTaskName -Action $wdAction -Trigger @($wdLogonTrigger, $wdKeepaliveTrigger) -Settings $wdSettings -Description 'Zero-token resident 60s health watchdog, auto-restart self-heal, and Memoria Core telemetry push.' -Force | Out-Null
+  Start-ScheduledTask -TaskName $watchdogTaskName -ErrorAction SilentlyContinue
+  Write-Host "[OK] Registered & started resident zero-flash daemon: $watchdogTaskName"
+
+  # 4c. Ensure Astral Bridge & Astral Router tasks also launch via run-hidden.vbs (zero console window flash on boot/restart)
+  foreach ($svcTask in @('Astral Bridge', 'Astral Router')) {
+    $existing = Get-ScheduledTask -TaskName $svcTask -ErrorAction SilentlyContinue
+    if ($existing -and $existing.Actions.Count -gt 0) {
+      $curExe = [string]$existing.Actions[0].Execute
+      $curArgs = [string]$existing.Actions[0].Arguments
+      if ($curExe -notlike '*wscript.exe*') {
+        $wrappedAction = New-ScheduledTaskAction -Execute $wscriptExe -Argument "//B //NoLogo `"$runHiddenVbs`" $curExe $curArgs"
+        $existing.Settings.Hidden = $true
+        Set-ScheduledTask -TaskName $svcTask -Action $wrappedAction -Settings $existing.Settings | Out-Null
+        Write-Host "[OK] Wrapped '$svcTask' with run-hidden.vbs (zero console flash on next start)"
+      } else {
+        Write-Host "[OK] '$svcTask' already uses zero-flash wscript launcher"
+      }
+    }
+  }
 } else {
-  Write-Host "[DRY-RUN] Would register hidden Scheduled Task: $taskName (every 15 min)"
-  Write-Host "[DRY-RUN] Would register hidden Scheduled Task: $watchdogTaskName (every 1 min)"
+  Write-Host "[DRY-RUN] Would register zero-flash Scheduled Task: $taskName (every 15 min)"
+  Write-Host "[DRY-RUN] Would register zero-flash resident daemon: $watchdogTaskName"
+  Write-Host "[DRY-RUN] Would wrap Astral Bridge & Astral Router tasks with run-hidden.vbs if needed"
 }
 
 # 5. Wire Router hooks + Claude retention safely

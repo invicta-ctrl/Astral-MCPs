@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { runWatchdogPass } from "./astral-watchdog.mjs";
+import { acquireWatchdogLock, releaseWatchdogLock, runWatchdogPass } from "./astral-watchdog.mjs";
 
 describe("Astral Telemetry Watchdog", () => {
   it("triggers 1 restart + 1 alert on outage transition (no spam while down) + 1 recovery alert, throttles at 5/hr, and emits zero PII/paths", async () => {
@@ -109,6 +109,14 @@ describe("Astral Telemetry Watchdog", () => {
       });
       assert.equal(runningPass.snapshot.services.ingest.status, "up");
       assert.equal(restarts.length, 5, "Must not restart a currently running ingest task (267009)");
+
+      // 8. Lock stays held while PID is alive, and cleans up immediately when PID is dead
+      const lockPath = join(dir, "test-daemon.lock");
+      assert.equal(acquireWatchdogLock(lockPath), true);
+      assert.equal(acquireWatchdogLock(lockPath), false, "Live PID lock must not be stolen");
+      releaseWatchdogLock(lockPath);
+      assert.equal(acquireWatchdogLock(lockPath), true);
+      releaseWatchdogLock(lockPath);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

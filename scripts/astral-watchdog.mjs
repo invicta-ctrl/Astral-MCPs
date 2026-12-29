@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Zero-token Astral Telemetry Watchdog, Self-Heal Auto-Restarter & Memoria Core Telemetry Pusher.
 // Plain Node.js (>=22), zero external deps, zero LLM calls, zero PII/local-paths/secrets in telemetry.
+import { randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
@@ -11,11 +12,18 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const ASTRAL_ROOT = resolve(process.env.ASTRAL_ROOT ?? resolve(__dirname, "..", ".."));
 const DEFAULT_AI_SESSIONS = resolve(process.env.ASTRAL_AI_SESSIONS_DIR ?? join(ASTRAL_ROOT, "ai-sessions"));
 const MAX_JSONL_BYTES = 1024 * 1024; // 1 MB
+const MAX_SNAPSHOT_BYTES = 16 * 1024; // 16 KB Memoria Worker limit
+const MAX_INCIDENTS = 20;
+const MAX_BY_SOURCE_KEYS = 12;
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_RESTARTS_PER_HOUR = 5;
 const RESTART_COOLDOWN_MS = 180 * 1000; // Allow slow warmups (e.g. REA bundle hashing + cloudflared) to finish
 const AUDIT_INTERVAL_MS = 15 * 60 * 1000;
 const INGEST_STALE_MS = 45 * 60 * 1000;
 const LOCK_STALE_MS = 5 * 60 * 1000;
+const VALID_INCIDENT_SERVICES = new Set(["bridge", "router", "cortex", "ingest", "pc"]);
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 
 function parseEnvFile(filePath) {
   const out = {};
@@ -178,45 +186,108 @@ async function defaultPostJson(url, body, headers = {}) {
   }
 }
 
-function pruneHour(timestamps, nowMs) {
-  return (timestamps ?? []).filter((t) => nowMs - t < 60 * 60 * 1000);
+function pruneWindow(timestamps, nowMs, windowMs) {
+  return (timestamps ?? []).filter((t) => typeof t === "number" && nowMs - t >= 0 && nowMs - t < windowMs);
 }
 
-/** Strips any accidental local paths or secrets from incident messages before telemetry export. */
-export function sanitizeMessage(msg) {
-  return String(msg ?? "")
-    .replace(/[A-Za-z]:\\[^\s"']+/g, "<path>")
-    .replace(/\/Users\/[^\s"']+/g, "<path>")
-    .replace(/\b(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,})\b/g, "<redacted>")
-    .slice(0, 200);
+function toIsoOrNull(value) {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+function toCount(value) {
+  const n = Number(value ?? 0);
+  return Number.isFinite(n) && n > 0 ? Math.min(1e12, Math.floor(n)) : 0;
+}
+
+/** Strips paths, backslashes, emails, keys/tokens, and control chars/newlines for Memoria plain-text validation. */
+export function sanitizeMessage(msg, maxLen = 200) {
+  const uuids = [];
+  const cleaned = String(msg ?? "")
+    .replace(UUID_RE, (m) => `@@UUID${uuids.push(m) - 1}@@`)
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")
+    .replace(/[A-Za-z]:[\\/][^\s"']*/g, "path-redacted")
+    .replace(/\\\\[^\s"']+/g, "path-redacted")
+    .replace(/%[A-Za-z_()0-9]+%/g, "path-redacted")
+    .replace(/\bfile:[^\s"']*/gi, "path-redacted")
+    .replace(/\$HOME\b/gi, "path-redacted")
+    .replace(/(^|[\s"'`(=,;[{<|>])(\/+|~\/)[^\s"']*/g, "$1path-redacted")
+    .replace(/[\w.-]*:\/(?!\/)[^\s"']*/g, "path-redacted")
+    .replace(/[\w.-]+\/[\w.-]+\/[\w.-]+\/[^\s"']*/g, "path-redacted")
+    .replace(/\\/g, " ")
+    .replace(/[?&](?:token|key|secret|password|auth|sig)=[^\s&"']*/gi, "")
+    .replace(/\/\/[^\s/]*@/g, "//")
+    .replace(/[\w.+%-]+@[a-z0-9.-]+(?:\.[a-z]{2,}|\[[^\]]*\])/gi, "email-redacted")
+    .replace(/[\w.+%-]@[a-z0-9[]/gi, "email-redacted")
+    .replace(/\b(?:sk|rk|pk|re)[-_][\w-]{8,}\b|\b(?:gh[pousr]|github_pat|xox[abprs])[-_][\w-]{8,}\b|\bAKIA[0-9A-Z]{8,}\b|\bAIza[\w-]{20,}\b|\beyJ[\w-]{10,}\b|\bbearer\s+\S{8,}|\b(?:password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S+/gi, "redacted")
+    .replace(/(?=[a-z]*\d)(?=\d*[a-z])[a-z0-9]{24,}|[a-z0-9]{40,}|(?=[\w+=-]*[a-z])(?=[\w+=-]*[A-Z])(?=[\w+=-]*\d)[\w+=-]{32,}/gi, "redacted")
+    .replace(/@@UUID(\d+)@@/g, (_, idx) => uuids[Number(idx)] ?? "id")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.slice(0, maxLen).trim();
+}
+
+const OPAQUE_SOURCE_KEY_RE = /(?=[a-z]*\d)(?=\d*[a-z])[a-z0-9]{24,}/;
+
+function normalizeBySource(rawBySource) {
+  if (!rawBySource || typeof rawBySource !== "object" || Array.isArray(rawBySource)) return {};
+  const merged = new Map();
+  for (const [rawKey, rawVal] of Object.entries(rawBySource)) {
+    const key = String(rawKey).toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32);
+    if (!key || OPAQUE_SOURCE_KEY_RE.test(key)) continue;
+    merged.set(key, Math.min(1e12, (merged.get(key) ?? 0) + toCount(rawVal)));
+  }
+  const top = [...merged.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, MAX_BY_SOURCE_KEYS);
+  return Object.fromEntries(top);
+}
+
+function normalizeIncident(raw, fallbackIso) {
+  const service = VALID_INCIDENT_SERVICES.has(raw?.service) ? raw.service : "pc";
+  const severity = raw?.severity === "critical" ? "critical" : "warning";
+  const state = raw?.state === "recovered" || raw?.severity === "info" ? "recovered" : "open";
+  const started_at = toIsoOrNull(raw?.started_at ?? raw?.at) ?? fallbackIso;
+  const resolved_at = state === "recovered" ? (toIsoOrNull(raw?.resolved_at ?? raw?.at) ?? fallbackIso) : null;
+  const id = sanitizeMessage(raw?.id, 64) || randomUUID();
+  const message = sanitizeMessage(raw?.message, 200) || "event";
+  return { id, service, severity, state, message, started_at, resolved_at };
+}
+
+function enforceSnapshotSize(snapshot) {
+  while (Buffer.byteLength(JSON.stringify(snapshot), "utf8") > MAX_SNAPSHOT_BYTES) {
+    const recIdx = snapshot.incidents.findLastIndex((i) => i.state === "recovered");
+    if (recIdx >= 0) {
+      snapshot.incidents.splice(recIdx, 1);
+    } else if (snapshot.incidents.length > 0) {
+      snapshot.incidents.pop();
+    } else if (snapshot.services.bridge.detail || snapshot.services.router.detail) {
+      delete snapshot.services.bridge.detail;
+      delete snapshot.services.router.detail;
+    } else {
+      break;
+    }
+  }
 }
 
 export function loadWatchdogState(stateFile) {
-  if (!existsSync(stateFile)) {
-    return {
-      services: {
-        bridge: { status: "unknown", consecutive_fails: 0, restarts: [] },
-        router: { status: "unknown", consecutive_fails: 0, restarts: [] },
-      },
-      accuracy_ok: true,
-      last_audit_ms: 0,
-      last_audit: null,
-      incidents: [],
-    };
-  }
+  const empty = {
+    services: {
+      bridge: { status: "unknown", consecutive_fails: 0, restarts: [], last_ok_at: null },
+      router: { status: "unknown", consecutive_fails: 0, restarts: [], last_ok_at: null },
+    },
+    accuracy_ok: true,
+    last_audit_ms: 0,
+    last_audit: null,
+    last_verified_at: null,
+    incidents: [],
+  };
+  if (!existsSync(stateFile)) return empty;
   try {
     return JSON.parse(readFileSync(stateFile, "utf8"));
   } catch {
-    return {
-      services: {
-        bridge: { status: "unknown", consecutive_fails: 0, restarts: [] },
-        router: { status: "unknown", consecutive_fails: 0, restarts: [] },
-      },
-      accuracy_ok: true,
-      last_audit_ms: 0,
-      last_audit: null,
-      incidents: [],
-    };
+    return empty;
   }
 }
 
@@ -259,48 +330,72 @@ export async function runWatchdogPass(opts = {}) {
 
   const state = loadWatchdogState(stateFile);
   const transitions = [];
-  const newIncidents = [];
 
-  const recordIncident = (service, severity, message) => {
-    const inc = { at: nowIso, service, severity, message: sanitizeMessage(message) };
-    newIncidents.push(inc);
-    state.incidents = [inc, ...(state.incidents ?? [])].slice(0, 20);
+  const recordIncident = (service, severity, message, incState = "open") => {
+    const inc = normalizeIncident({
+      id: randomUUID(),
+      service,
+      severity: severity === "critical" ? "critical" : "warning",
+      state: incState,
+      message,
+      started_at: nowIso,
+      resolved_at: incState === "recovered" ? nowIso : null,
+    }, nowIso);
+    state.incidents = [inc, ...(state.incidents ?? []).map((raw) => normalizeIncident(raw, nowIso))].slice(0, MAX_INCIDENTS);
+  };
+
+  const resolveServiceIncidents = (service) => {
+    let resolvedAny = false;
+    state.incidents = (state.incidents ?? []).map((raw) => {
+      const inc = normalizeIncident(raw, nowIso);
+      if (inc.service === service && inc.state === "open") {
+        resolvedAny = true;
+        return { ...inc, state: "recovered", resolved_at: nowIso };
+      }
+      return inc;
+    });
+    return resolvedAny;
   };
 
   async function checkHttpService(key, taskName, localUrl, expectedName, publicHost) {
-    const svcState = state.services[key] ?? { status: "unknown", consecutive_fails: 0, restarts: [] };
-    svcState.restarts = pruneHour(svcState.restarts, nowMs);
+    const svcState = state.services[key] ?? { status: "unknown", consecutive_fails: 0, restarts: [], last_ok_at: null };
+    svcState.restarts = pruneWindow(svcState.restarts, nowMs, DAY_MS);
 
     let local = await httpProbe(localUrl, expectedName);
     let tunnel = publicHost ? await httpProbe(`https://${publicHost}/health`, expectedName) : { up: true, unconfigured: true };
     let isUp = local.up && (tunnel.unconfigured || tunnel.up);
+    let failReason = isUp ? "" : (!local.up ? `local ${local.reason ?? "unreachable"}` : `tunnel ${tunnel.reason ?? "unreachable"}`);
 
     if (isUp) {
       if (svcState.status === "down") {
         transitions.push({ service: key, from: "down", to: "up", message: `${taskName} recovered` });
-        recordIncident(key, "info", `${taskName} recovered`);
+        if (!resolveServiceIncidents(key)) {
+          recordIncident(key, "warning", `${taskName} recovered`, "recovered");
+        }
       }
       svcState.status = "up";
       svcState.consecutive_fails = 0;
+      svcState.last_ok_at = nowIso;
     } else {
       svcState.consecutive_fails = (svcState.consecutive_fails ?? 0) + 1;
-      const failReason = !local.up ? `local ${local.reason}` : `tunnel ${tunnel.reason}`;
       if (svcState.consecutive_fails >= 2) {
         if (svcState.status !== "down") {
           transitions.push({ service: key, from: svcState.status, to: "down", message: `${taskName} down (${failReason})` });
-          recordIncident(key, "critical", `${taskName} down (${failReason})`);
+          recordIncident(key, "critical", `${taskName} down (${failReason})`, "open");
         }
         svcState.status = "down";
 
         // Attempt auto-restart (capped at MAX_RESTARTS_PER_HOUR, with post-restart warmup cooldown)
         const cooldownMs = opts.restartCooldownMs ?? RESTART_COOLDOWN_MS;
         const inCooldown = svcState.last_restart_ms && (nowMs - svcState.last_restart_ms) < cooldownMs;
+        const restarts1h = pruneWindow(svcState.restarts, nowMs, HOUR_MS);
         if (inCooldown) {
           // Still warming up from a recent restart; do not kill mid-warmup
-        } else if (svcState.restarts.length < MAX_RESTARTS_PER_HOUR) {
+        } else if (restarts1h.length < MAX_RESTARTS_PER_HOUR) {
           svcState.restarts.push(nowMs);
           svcState.last_restart_ms = nowMs;
-          recordIncident(key, "warn", `Auto-restarting ${taskName} (${svcState.restarts.length}/${MAX_RESTARTS_PER_HOUR} this hour)`);
+          const count1h = restarts1h.length + 1;
+          recordIncident(key, "warning", `Auto-restarting ${taskName} (${count1h} of ${MAX_RESTARTS_PER_HOUR} this hour)`, "open");
           restartTask(taskName);
           for (let i = 0; i < 15; i++) {
             await sleep(1000);
@@ -311,25 +406,43 @@ export async function runWatchdogPass(opts = {}) {
             tunnel = publicHost ? await httpProbe(`https://${publicHost}/health`, expectedName) : { up: true, unconfigured: true };
             if (tunnel.unconfigured || tunnel.up) {
               isUp = true;
+              failReason = "";
               svcState.status = "up";
               svcState.consecutive_fails = 0;
+              svcState.last_ok_at = nowIso;
               transitions.push({ service: key, from: "down", to: "up", message: `${taskName} auto-recovered after restart` });
-              recordIncident(key, "info", `${taskName} auto-recovered after restart`);
+              if (!resolveServiceIncidents(key)) {
+                recordIncident(key, "warning", `${taskName} auto-recovered after restart`, "recovered");
+              }
+            } else {
+              failReason = `tunnel ${tunnel.reason ?? "unreachable"}`;
             }
+          } else {
+            failReason = `local ${local.reason ?? "unreachable"}`;
           }
         } else {
-          recordIncident(key, "critical", `${taskName} restart throttle reached (${MAX_RESTARTS_PER_HOUR}/hr)`);
+          recordIncident(key, "critical", `${taskName} restart throttle reached (${MAX_RESTARTS_PER_HOUR} per hour)`, "open");
         }
       }
     }
 
     state.services[key] = svcState;
-    return {
-      status: isUp ? "up" : "down",
-      latency_ms: local.latency_ms ?? null,
-      tunnel_status: tunnel.unconfigured ? "unconfigured" : (tunnel.up ? "up" : "down"),
-      restarts_1h: svcState.restarts.length,
+    const status = !local.up ? "down" : (tunnel.unconfigured || tunnel.up) ? "up" : "degraded";
+    const endpoint = {
+      status,
+      local_ok: Boolean(local.up),
+      tunnel_ok: tunnel.unconfigured ? null : Boolean(tunnel.up),
+      latency_ms: typeof local.latency_ms === "number" && Number.isFinite(local.latency_ms)
+        ? Math.max(0, Math.min(600_000, Math.round(local.latency_ms)))
+        : null,
+      restarts_24h: Math.min(100_000, svcState.restarts.length),
+      last_ok_at: toIsoOrNull(svcState.last_ok_at),
     };
+    if (status !== "up") {
+      const detail = sanitizeMessage(failReason, 200);
+      if (detail) endpoint.detail = detail;
+    }
+    return endpoint;
   }
 
   const bridgeInfo = await checkHttpService(
@@ -378,7 +491,7 @@ export async function runWatchdogPass(opts = {}) {
   state.last_ingest_bad = ingestTaskBad;
 
   if (needPeriodicCheck && ingestTaskBad) {
-    recordIncident("ingest", "warn", "Astral Cortex Ingest Watch stale or non-zero; triggering catch-up");
+    recordIncident("ingest", "warning", "Astral Cortex Ingest Watch stale or non-zero; triggering catch-up", "open");
     restartTask("Astral Cortex Ingest Watch");
   }
 
@@ -390,16 +503,22 @@ export async function runWatchdogPass(opts = {}) {
       audit = freshAudit;
       state.last_audit = freshAudit;
       state.last_audit_ms = nowMs;
+      if (Boolean(freshAudit.chains_valid ?? true)) {
+        state.last_verified_at = nowIso;
+      }
     }
   }
 
   const accuracyOk = Boolean(audit?.accuracy_ok ?? true);
   if (state.accuracy_ok !== false && !accuracyOk) {
-    transitions.push({ service: "ingest", from: "ok", to: "degraded", message: `Cortex accuracy audit failed: ${(audit?.issues ?? []).join("; ")}` });
-    recordIncident("ingest", "warn", `Accuracy audit failed: ${(audit?.issues ?? []).join("; ")}`);
+    const issueMsg = `Accuracy audit failed: ${(audit?.issues ?? []).join("; ")}`;
+    transitions.push({ service: "ingest", from: "ok", to: "degraded", message: `Cortex ${issueMsg}` });
+    recordIncident("ingest", "warning", issueMsg, "open");
   } else if (state.accuracy_ok === false && accuracyOk) {
     transitions.push({ service: "ingest", from: "degraded", to: "ok", message: "Cortex accuracy audit recovered" });
-    recordIncident("ingest", "info", "Cortex accuracy audit recovered");
+    if (!resolveServiceIncidents("ingest")) {
+      recordIncident("ingest", "warning", "Cortex accuracy audit recovered", "recovered");
+    }
   }
   state.accuracy_ok = accuracyOk;
 
@@ -408,14 +527,20 @@ export async function runWatchdogPass(opts = {}) {
 
   const overall =
     bridgeInfo.status === "down" && routerInfo.status === "down"
-      ? "down"
-      : bridgeInfo.status === "down" || routerInfo.status === "down" || !cortexUp || ingestStatus !== "up"
+      ? "outage"
+      : bridgeInfo.status !== "up" || routerInfo.status !== "up" || !cortexUp || ingestStatus !== "up"
         ? "degraded"
         : "healthy";
 
+  const rawExitCode = ingestTask?.last_result;
+  const lastExitCode =
+    typeof rawExitCode === "number" && Number.isInteger(rawExitCode) && rawExitCode >= -0x8000_0000 && rawExitCode <= 0xffff_ffff
+      ? rawExitCode
+      : null;
+
   const snapshot = {
     schema_version: "1.0.0",
-    node: opts.node ?? process.env.ASTRAL_BRIDGE_NODE ?? hostname(),
+    node: sanitizeMessage(opts.node ?? process.env.ASTRAL_BRIDGE_NODE ?? hostname(), 32) || "pc-1",
     reported_at: nowIso,
     overall,
     services: {
@@ -423,30 +548,28 @@ export async function runWatchdogPass(opts = {}) {
       router: routerInfo,
       cortex: {
         status: cortexUp ? "up" : "down",
-        engrams_total: audit?.engrams_total ?? cortexStatus?.counts?.total ?? 0,
-        engrams_kept: audit?.engrams_kept ?? 0,
-        engrams_saved: audit?.engrams_saved ?? 0,
         chains_valid: Boolean(audit?.chains_valid ?? true),
+        engrams_total: toCount(audit?.engrams_total ?? cortexStatus?.counts?.total),
+        engrams_kept: toCount(audit?.engrams_kept),
+        engrams_saved: toCount(audit?.engrams_saved),
+        reading_off: Boolean(cortexStatus?.reading_off ?? false),
+        writing_off: Boolean(cortexStatus?.writing_off ?? false),
+        last_verified_at: toIsoOrNull(state.last_verified_at),
       },
       ingest: {
         status: ingestStatus,
+        last_run_at: toIsoOrNull(ingestTask?.last_run),
+        last_exit_code: lastExitCode,
+        files_tracked: toCount(audit?.files_tracked),
+        subagents_tracked: toCount(audit?.subagents_tracked),
         accuracy_ok: accuracyOk,
-        files_tracked: audit?.files_tracked ?? 0,
-        subagents_tracked: audit?.subagents_tracked ?? 0,
-        untracked_files: audit?.untracked_files ?? 0,
-        stale_cursors: audit?.stale_cursors ?? 0,
-        parse_errors_24h: audit?.parse_errors_24h ?? 0,
-        last_task_result: typeof ingestTask?.last_result === "number" ? ingestTask.last_result : null,
-        last_run_at: ingestTask?.last_run ?? null,
+        parse_errors_24h: toCount(audit?.parse_errors_24h),
+        by_source: normalizeBySource(audit?.by_source),
       },
     },
-    incidents: (state.incidents ?? []).slice(0, 10).map((i) => ({
-      at: i.at,
-      service: i.service,
-      severity: i.severity,
-      message: sanitizeMessage(i.message),
-    })),
+    incidents: (state.incidents ?? []).slice(0, MAX_INCIDENTS).map((i) => normalizeIncident(i, nowIso)),
   };
+  enforceSnapshotSize(snapshot);
 
   // Persist state & telemetry snapshots
   saveWatchdogState(stateFile, state);

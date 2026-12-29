@@ -1,20 +1,122 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { acquireWatchdogLock, releaseWatchdogLock, runWatchdogPass } from "./astral-watchdog.mjs";
+import { acquireWatchdogLock, releaseWatchdogLock, runWatchdogPass, sanitizeMessage } from "./astral-watchdog.mjs";
+
+const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})$/;
+const SOURCE_RE = /^[a-z0-9-]{1,32}$/;
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+const PRIVATE_PATTERNS = [
+  /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/,
+  /\\|\b[a-z]:\/|%[a-z_()0-9]+%/i,
+  /(^|[\s"'`(=,;[{<|>])(\/+|~\/)[\w.~$-]|:\/(?!\/)[\w.~]|\bfile:|\$HOME\b|[\w.-]+\/[\w.-]+\/[\w.-]+\//i,
+  /[\w.+%-]@[a-z0-9[]|\/\/[^\s/]*@|[?&](token|key|secret|password|auth|sig)=/i,
+  /\b(sk|rk|pk|re)[-_][\w-]{8,}|\b(gh[pousr]|github_pat|xox[abprs])[-_][\w-]{8,}|\bAKIA[0-9A-Z]{8,}|\bAIza[\w-]{20,}|\beyJ[\w-]{10,}|\bbearer\s+\S{8,}|\b(password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S/i,
+  /(?=[a-z]*\d)(?=\d*[a-z])[a-z0-9]{24,}|[a-z0-9]{40,}|(?=[\w+=-]*[a-z])(?=[\w+=-]*[A-Z])(?=[\w+=-]*\d)[\w+=-]{32,}/,
+];
+
+function assertCleanText(value, label, min = 1, max = 200) {
+  assert.equal(typeof value, "string", `${label} must be a string`);
+  assert.ok(value.length >= min && value.length <= max, `${label} length ${value.length} out of [${min}, ${max}]`);
+  const scrubbed = value.replace(UUID_RE, "id");
+  for (const re of PRIVATE_PATTERNS) {
+    assert.ok(!re.test(scrubbed), `${label} failed plain-text rule ${re}: ${value}`);
+  }
+}
+
+function assertIsoOrNull(value, label) {
+  if (value === null) return;
+  assert.equal(typeof value, "string", `${label} must be string|null`);
+  assert.ok(value.length <= 40 && ISO_RE.test(value) && Number.isFinite(Date.parse(value)), `${label} invalid ISO: ${value}`);
+}
+
+function assertValidSnapshot(snapshot) {
+  const bytes = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+  assert.ok(bytes <= 16 * 1024, `Snapshot exceeds 16 KB: ${bytes}`);
+  assert.deepEqual(Object.keys(snapshot).sort(), ["incidents", "node", "overall", "reported_at", "schema_version", "services"]);
+  assert.equal(snapshot.schema_version, "1.0.0");
+  assertCleanText(snapshot.node, "node", 1, 32);
+  assertIsoOrNull(snapshot.reported_at, "reported_at");
+  assert.ok(snapshot.reported_at !== null);
+  assert.ok(["healthy", "degraded", "outage"].includes(snapshot.overall), `bad overall: ${snapshot.overall}`);
+
+  assert.deepEqual(Object.keys(snapshot.services).sort(), ["bridge", "cortex", "ingest", "router"]);
+  for (const key of ["bridge", "router"]) {
+    const ep = snapshot.services[key];
+    const allowed = ep.detail === undefined
+      ? ["last_ok_at", "latency_ms", "local_ok", "restarts_24h", "status", "tunnel_ok"]
+      : ["detail", "last_ok_at", "latency_ms", "local_ok", "restarts_24h", "status", "tunnel_ok"];
+    assert.deepEqual(Object.keys(ep).sort(), allowed, `${key} keys mismatch`);
+    assert.ok(["up", "degraded", "down"].includes(ep.status));
+    assert.equal(typeof ep.local_ok, "boolean");
+    assert.ok(ep.tunnel_ok === null || typeof ep.tunnel_ok === "boolean");
+    assert.ok(ep.latency_ms === null || (typeof ep.latency_ms === "number" && ep.latency_ms >= 0 && ep.latency_ms <= 600_000));
+    assert.ok(Number.isInteger(ep.restarts_24h) && ep.restarts_24h >= 0 && ep.restarts_24h <= 100_000);
+    assertIsoOrNull(ep.last_ok_at, `${key}.last_ok_at`);
+    if (ep.detail !== undefined) assertCleanText(ep.detail, `${key}.detail`, 0, 200);
+  }
+
+  const c = snapshot.services.cortex;
+  assert.deepEqual(Object.keys(c).sort(), [
+    "chains_valid", "engrams_kept", "engrams_saved", "engrams_total", "last_verified_at", "reading_off", "status", "writing_off",
+  ]);
+  assert.ok(["up", "degraded", "down"].includes(c.status));
+  assert.equal(typeof c.chains_valid, "boolean");
+  for (const k of ["engrams_total", "engrams_kept", "engrams_saved"]) {
+    assert.ok(Number.isInteger(c[k]) && c[k] >= 0 && c[k] <= 1e12, `cortex.${k}`);
+  }
+  assert.equal(typeof c.reading_off, "boolean");
+  assert.equal(typeof c.writing_off, "boolean");
+  assertIsoOrNull(c.last_verified_at, "cortex.last_verified_at");
+
+  const ing = snapshot.services.ingest;
+  assert.deepEqual(Object.keys(ing).sort(), [
+    "accuracy_ok", "by_source", "files_tracked", "last_exit_code", "last_run_at", "parse_errors_24h", "status", "subagents_tracked",
+  ]);
+  assert.ok(["up", "degraded", "down"].includes(ing.status));
+  assertIsoOrNull(ing.last_run_at, "ingest.last_run_at");
+  assert.ok(ing.last_exit_code === null || (Number.isInteger(ing.last_exit_code) && ing.last_exit_code >= -0x8000_0000 && ing.last_exit_code <= 0xffff_ffff));
+  for (const k of ["files_tracked", "subagents_tracked", "parse_errors_24h"]) {
+    assert.ok(Number.isInteger(ing[k]) && ing[k] >= 0 && ing[k] <= 1e12, `ingest.${k}`);
+  }
+  assert.equal(typeof ing.accuracy_ok, "boolean");
+  assert.ok(ing.by_source && typeof ing.by_source === "object" && !Array.isArray(ing.by_source));
+  const entries = Object.entries(ing.by_source);
+  assert.ok(entries.length <= 12, `by_source has ${entries.length} keys (> 12)`);
+  for (const [k, v] of entries) {
+    assert.ok(SOURCE_RE.test(k), `invalid by_source key: ${k}`);
+    assertCleanText(k, `by_source.${k}`, 1, 32);
+    assert.ok(Number.isInteger(v) && v >= 0 && v <= 1e12);
+  }
+
+  assert.ok(Array.isArray(snapshot.incidents) && snapshot.incidents.length <= 20);
+  for (const inc of snapshot.incidents) {
+    assert.deepEqual(Object.keys(inc).sort(), ["id", "message", "resolved_at", "service", "severity", "started_at", "state"]);
+    assertCleanText(inc.id, "incident.id", 1, 64);
+    assert.ok(["bridge", "router", "cortex", "ingest", "pc"].includes(inc.service));
+    assert.ok(["warning", "critical"].includes(inc.severity));
+    assert.ok(["open", "recovered"].includes(inc.state));
+    assertCleanText(inc.message, "incident.message", 1, 200);
+    assertIsoOrNull(inc.started_at, "incident.started_at");
+    assert.ok(inc.started_at !== null);
+    assertIsoOrNull(inc.resolved_at, "incident.resolved_at");
+  }
+}
 
 describe("Astral Telemetry Watchdog", () => {
-  it("triggers 1 restart + 1 alert on outage transition (no spam while down) + 1 recovery alert, throttles at 5/hr, and emits zero PII/paths", async () => {
+  it("matches live Memoria Worker contract, handles outage/recovery/throttle/degraded/267009, and locks by PID", async () => {
     const dir = mkdtempSync(join(tmpdir(), "astral-watchdog-test-"));
     try {
       let bridgeUp = true;
+      let routerUp = true;
+      let bridgeTunnelUp = true;
       const toasts = [];
       const restarts = [];
       const pushed = [];
 
-      const baseOpts = (nowMs) => ({
+      const baseOpts = (nowMs, extra = {}) => ({
         nowMs,
         stateDir: dir,
         node: "test-node",
@@ -23,17 +125,20 @@ describe("Astral Telemetry Watchdog", () => {
           MEMORIA_WORKER_URL: "https://memoria.example",
           ASTRAL_TELEMETRY_TOKEN: "tok_test_123",
         },
-        bridgeEnv: {},
+        bridgeEnv: { ASTRAL_BRIDGE_PUBLIC_HOST: "bridge.example" },
         routerEnv: {},
         sleep: async () => {},
         httpProbe: async (url) => {
+          if (url.includes("bridge.example")) {
+            return bridgeTunnelUp ? { up: true, latency_ms: 14 } : { up: false, latency_ms: 0, reason: "HTTP 530" };
+          }
           if (url.includes("8788")) {
             return bridgeUp ? { up: true, latency_ms: 8 } : { up: false, latency_ms: 0, reason: "ECONNREFUSED" };
           }
-          return { up: true, latency_ms: 6 };
+          return routerUp ? { up: true, latency_ms: 6 } : { up: false, latency_ms: 0, reason: "ECONNREFUSED" };
         },
         runCortex: (cmd) => {
-          if (cmd[0] === "status") return { counts: { total: 42 } };
+          if (cmd[0] === "status") return { counts: { total: 42 }, reading_off: false, writing_off: true };
           return {
             accuracy_ok: true,
             chains_valid: true,
@@ -45,6 +150,10 @@ describe("Astral Telemetry Watchdog", () => {
             untracked_files: 0,
             stale_cursors: 0,
             parse_errors_24h: 0,
+            by_source: {
+              ...Object.fromEntries(Array.from({ length: 15 }, (_, i) => [`Source_${i}`, 100 - i])),
+              abc123def456ghi789jkl012: 999,
+            },
             issues: [],
           };
         },
@@ -55,62 +164,121 @@ describe("Astral Telemetry Watchdog", () => {
           pushed.push({ url, body, headers });
           return true;
         },
+        ...extra,
       });
 
       const t0 = Date.parse("2026-12-28T12:00:00Z");
 
-      // 1. Healthy baseline
+      // 1. Healthy baseline with >12 uppercase/underscore by_source keys normalized to <=12 valid keys
       const p1 = await runWatchdogPass(baseOpts(t0));
+      assertValidSnapshot(p1.snapshot);
       assert.equal(p1.snapshot.overall, "healthy");
       assert.equal(p1.snapshot.services.bridge.status, "up");
+      assert.equal(p1.snapshot.services.bridge.local_ok, true);
+      assert.equal(p1.snapshot.services.bridge.tunnel_ok, true);
+      assert.equal(p1.snapshot.services.bridge.last_ok_at, new Date(t0).toISOString());
+      assert.equal(p1.snapshot.services.router.tunnel_ok, null);
+      assert.equal(p1.snapshot.services.cortex.reading_off, false);
+      assert.equal(p1.snapshot.services.cortex.writing_off, true);
+      assert.equal(p1.snapshot.services.cortex.last_verified_at, new Date(t0).toISOString());
       assert.equal(p1.snapshot.services.ingest.subagents_tracked, 2);
+      assert.equal(p1.snapshot.services.ingest.last_exit_code, 0);
+      assert.equal(Object.keys(p1.snapshot.services.ingest.by_source).length, 12);
+      assert.equal(p1.snapshot.services.ingest.by_source["source-0"], 100);
+      assert.equal(p1.snapshot.services.ingest.by_source["abc123def456ghi789jkl012"], undefined);
       assert.equal(toasts.length, 0);
       assert.equal(restarts.length, 0);
       assert.equal(pushed.length, 1);
 
       // 2. First bridge failure (consecutive_fails = 1 -> no restart or outage alert yet)
       bridgeUp = false;
-      await runWatchdogPass(baseOpts(t0 + 60_000));
+      const pFail1 = await runWatchdogPass(baseOpts(t0 + 60_000));
+      assertValidSnapshot(pFail1.snapshot);
+      assert.equal(pFail1.snapshot.overall, "degraded");
+      assert.equal(pFail1.snapshot.services.bridge.local_ok, false);
+      assert.ok(pFail1.snapshot.services.bridge.detail);
       assert.equal(toasts.length, 0);
       assert.equal(restarts.length, 0);
 
       // 3. Second consecutive bridge failure -> 1 outage alert + 1 auto-restart
-      await runWatchdogPass(baseOpts(t0 + 120_000));
+      const pFail2 = await runWatchdogPass(baseOpts(t0 + 120_000));
+      assertValidSnapshot(pFail2.snapshot);
       assert.equal(toasts.length, 1);
       assert.match(toasts[0].title, /bridge: DOWN/i);
       assert.equal(restarts.length, 1);
+      assert.equal(pFail2.snapshot.services.bridge.restarts_24h, 1);
+      assert.ok(pFail2.snapshot.incidents.some((i) => i.service === "bridge" && i.state === "open" && i.severity === "critical"));
 
       // 4. Continued outage -> NO duplicate outage toast, restarts capped at 5/hr
+      let pLoop;
       for (let i = 3; i <= 9; i++) {
-        await runWatchdogPass(baseOpts(t0 + i * 60_000));
+        pLoop = await runWatchdogPass(baseOpts(t0 + i * 60_000));
+        assertValidSnapshot(pLoop.snapshot);
       }
       assert.equal(toasts.length, 1, "Must NOT spam outage alerts while service remains down");
       assert.equal(restarts.length, 5, "Auto-restarts must throttle at max 5/hour");
+      assert.equal(pLoop.snapshot.services.bridge.restarts_24h, 5);
 
-      // 5. Bridge recovers -> exactly 1 recovery toast
+      // 5. Both bridge and router down -> overall is "outage"
+      routerUp = false;
+      const pOutage = await runWatchdogPass(baseOpts(t0 + 10 * 60_000));
+      assertValidSnapshot(pOutage.snapshot);
+      assert.equal(pOutage.snapshot.overall, "outage");
+
+      // 6. Both recover -> bridge open incidents flip to "recovered" with resolved_at
       bridgeUp = true;
-      const pRec = await runWatchdogPass(baseOpts(t0 + 10 * 60_000));
+      routerUp = true;
+      const pRec = await runWatchdogPass(baseOpts(t0 + 11 * 60_000));
+      assertValidSnapshot(pRec.snapshot);
       assert.equal(pRec.snapshot.overall, "healthy");
       assert.equal(toasts.length, 2);
       assert.match(toasts[1].title, /bridge: UP/i);
+      const bridgeOpen = pRec.snapshot.incidents.filter((i) => i.service === "bridge" && i.state === "open");
+      assert.equal(bridgeOpen.length, 0);
+      assert.ok(pRec.snapshot.incidents.some((i) => i.service === "bridge" && i.state === "recovered" && i.resolved_at === new Date(t0 + 11 * 60_000).toISOString()));
 
-      // 6. Verify persisted AstralTelemetrySnapshot has zero local paths, PII, or secrets
+      // 7. Local up + tunnel down -> status "degraded", local_ok true, tunnel_ok false
+      bridgeTunnelUp = false;
+      const pDeg = await runWatchdogPass(baseOpts(t0 + 12 * 60_000));
+      assertValidSnapshot(pDeg.snapshot);
+      assert.equal(pDeg.snapshot.services.bridge.status, "degraded");
+      assert.equal(pDeg.snapshot.services.bridge.local_ok, true);
+      assert.equal(pDeg.snapshot.services.bridge.tunnel_ok, false);
+      assert.equal(pDeg.snapshot.overall, "degraded");
+      bridgeTunnelUp = true;
+
+      // 8. Verify persisted telemetry-latest.json passes full schema & contains zero paths/secrets
       const latestRaw = readFileSync(join(dir, "telemetry-latest.json"), "utf8");
       assert.ok(!/[A-Za-z]:\\Users\\/i.test(latestRaw), "Telemetry must not contain local Windows user paths");
       assert.ok(!/tok_test_123/.test(latestRaw), "Telemetry must not contain auth tokens");
       const latest = JSON.parse(latestRaw);
-      assert.equal(latest.schema_version, "1.0.0");
-      assert.equal(latest.services.ingest.subagents_tracked, 2);
+      assertValidSnapshot(latest);
 
-      // 7. Windows SCHED_S_TASK_RUNNING (267009) must NOT trigger a false ingest restart
+      // 9. Windows SCHED_S_TASK_RUNNING (267009) must NOT trigger a false ingest restart
+      const restartsBefore = restarts.length;
       const runningPass = await runWatchdogPass({
-        ...baseOpts(t0 + 11 * 60_000),
-        inspectTask: () => ({ state: "Running", last_result: 267009, last_run: new Date(t0 + 11 * 60_000).toISOString() }),
+        ...baseOpts(t0 + 13 * 60_000),
+        inspectTask: () => ({ state: "Running", last_result: 267009, last_run: new Date(t0 + 13 * 60_000).toISOString() }),
       });
+      assertValidSnapshot(runningPass.snapshot);
       assert.equal(runningPass.snapshot.services.ingest.status, "up");
-      assert.equal(restarts.length, 5, "Must not restart a currently running ingest task (267009)");
+      assert.equal(restarts.length, restartsBefore, "Must not restart a currently running ingest task (267009)");
 
-      // 8. Lock stays held while PID is alive, and cleans up immediately when PID is dead
+      // 10. Caps incidents at 20 and stays <= 16 KB even with 25 oversized dirty legacy incidents
+      const stateFile = join(dir, "watchdog-state.json");
+      const state = JSON.parse(readFileSync(stateFile, "utf8"));
+      state.incidents = Array.from({ length: 25 }, (_, i) => ({
+        at: new Date(t0 + i * 1000).toISOString(),
+        service: "pc",
+        severity: "warn",
+        message: `err ${i} C:\\Users\\example\\secret.txt /home/example/.env example@example.com sk-proj-1234567890abcdef123456\nline2 ` + "x".repeat(400),
+      }));
+      writeFileSync(stateFile, JSON.stringify(state));
+      const pCap = await runWatchdogPass(baseOpts(t0 + 14 * 60_000));
+      assertValidSnapshot(pCap.snapshot);
+      assert.equal(pCap.snapshot.incidents.length, 20);
+
+      // 11. Lock stays held while PID is alive, and cleans up immediately when PID is dead
       const lockPath = join(dir, "test-daemon.lock");
       assert.equal(acquireWatchdogLock(lockPath), true);
       assert.equal(acquireWatchdogLock(lockPath), false, "Live PID lock must not be stolen");
@@ -120,5 +288,25 @@ describe("Astral Telemetry Watchdog", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("sanitizes backslashes, paths, emails, tokens, and newlines to plain text", () => {
+    const dirty = [
+      "fail at D:\\Users\\example\\file.txt",
+      "unc \\\\server\\share\\x",
+      "unix /home/example/.env ~/key",
+      "deep foo/bar/baz/qux",
+      "mail user@example.com",
+      "tok sk-proj-1234567890abcdefghij ghp_1234567890abcdefghij token=supersecret",
+      "url https://u:p@host.local/a?sig=xyz",
+      "line1\nline2\r\nline3",
+    ].join(" ");
+    const clean = sanitizeMessage(dirty, 200);
+    assertCleanText(clean, "sanitizeMessage", 1, 200);
+    assert.ok(!clean.includes("\\"));
+    assert.ok(!clean.includes("\n"));
+    assert.ok(!clean.includes("@"));
+    assert.ok(!clean.includes("supersecret"));
+    assert.ok(!clean.includes("example"));
   });
 });

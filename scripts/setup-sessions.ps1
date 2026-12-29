@@ -2,10 +2,10 @@
 .SYNOPSIS
   Idempotent setup for Astral Zero-Token Unified AI Sessions (Claude Code, Gemini CLI, Antigravity).
 .DESCRIPTION
-  Creates D:\Documents\Projects\Astral\ai-sessions\ outside all .git repos, safely relocates
+  Creates <ASTRAL_ROOT>\ai-sessions\ outside all .git repos, safely relocates
   Astral Cortex home via `cortex home move`, registers the hidden 15-minute `Astral Cortex Ingest Watch`
-  Windows Scheduled Task, and wires zero-token detached hooks + retention across Claude Code,
-  Gemini CLI, and Antigravity.
+  Windows Scheduled Task (which also runs `cortex digest` to refresh handoff-pack.md and workspace-index.md),
+  and wires zero-token detached hooks + retention across Claude Code, Gemini CLI, and Antigravity.
 #>
 [CmdletBinding()]
 param(
@@ -27,7 +27,9 @@ $aiSessionsDir = Join-Path $astralRoot 'ai-sessions'
 $cortexHomeTarget = Join-Path $aiSessionsDir 'cortex-home'
 $stateDir = Join-Path $aiSessionsDir 'state'
 $digestsDir = Join-Path $aiSessionsDir 'digests'
+$handoffsDir = Join-Path $aiSessionsDir 'handoffs'
 $archiveDir = Join-Path $aiSessionsDir 'archive'
+$accountsExamplePath = Join-Path $stateDir 'accounts.example.json'
 $cortexCli = Join-Path $astralRoot 'cortex\dist\src\cli.js'
 $routerSetup = Join-Path $astralRoot 'router\plugin\setup.mjs'
 $watchdogScript = Join-Path $PSScriptRoot 'astral-watchdog.mjs'
@@ -56,8 +58,10 @@ This folder holds local-only runtime data outside all Git repositories and cloud
 
 - ``cortex-home/`` — Astral Cortex append-only cryptographic ledger and OpenTimestamps proofs.
 - ``state/`` — Incremental ingest cursors (``ingest-cursors.json``), rotated ``ingest-watch.log``, ``telemetry-latest.json``, ``telemetry.jsonl``, and optional local-only ``watchdog.env``.
-- ``digests/`` — Zero-LLM deterministic Markdown/JSON rollups (``< 2 KB`` each).
+- ``digests/`` — Zero-LLM deterministic Markdown/JSON rollups (``handoff-pack.md``, ``workspace-index.md``, ``< 2 KB`` each).
+- ``handoffs/`` — Local-only cross-agent handoff briefs and notes.
 - ``archive/`` — Reserved cold folder for optional rotated raw archives.
+- ``state/accounts.example.json`` — Template for optional local-only multi-account labels (copy to ``state/accounts.json``, never commit).
 
 ## Optional Local Watchdog Config (``state/watchdog.env``)
 Never commit ``watchdog.env`` to Git. Copy ``state/watchdog.env.example`` to ``state/watchdog.env`` to enable:
@@ -75,15 +79,74 @@ $watchdogEnvExample = @"
 # ASTRAL_ALERT_WEBHOOK_URL=https://hooks.example.com/astral-alerts
 "@
 
+$accountsExample = @"
+{
+  "`$comment": "Template for local-only ai-sessions/state/accounts.json (outside Git). Never add emails, tokens, or credentials.",
+  "claude": {
+    "claude-1": {
+      "config_dir": "<USERPROFILE>\\.claude",
+      "role": "flagship-repo-lead",
+      "status": "active"
+    },
+    "claude-2": {
+      "config_dir": "<USERPROFILE>\\.claude-2",
+      "role": "hot-swap-overflow-parallel-builder",
+      "status": "unconfigured"
+    }
+  },
+  "gemini": {
+    "gemini-1": {
+      "config_dir": "<USERPROFILE>\\.gemini",
+      "role": "architect-verifier",
+      "status": "active"
+    },
+    "gemini-2": {
+      "config_dir": "<USERPROFILE>\\.gemini-2",
+      "role": "overflow-verifier",
+      "status": "unconfigured"
+    }
+  },
+  "antigravity": {
+    "agy": {
+      "config_dir": "<USERPROFILE>\\.gemini\\antigravity",
+      "role": "multi-repo-backend-orchestrator",
+      "status": "active"
+    }
+  },
+  "web_tools": [
+    "gemini-web",
+    "duet-1",
+    "duet-2"
+  ]
+}
+"@
+
 if ($Apply) {
-  foreach ($d in @($aiSessionsDir, $stateDir, $digestsDir, $archiveDir)) {
+  foreach ($d in @($aiSessionsDir, $stateDir, $digestsDir, $handoffsDir, $archiveDir)) {
     New-Item -ItemType Directory -Force -Path $d | Out-Null
   }
-  Set-Content -Path $readmePath -Value $readmeContent -Encoding UTF8
+  if (-not (Test-Path $readmePath)) {
+    Set-Content -Path $readmePath -Value $readmeContent -Encoding UTF8
+    Write-Host "[OK] Created $readmePath"
+  } else {
+    Write-Host "[OK] Kept existing $readmePath"
+  }
   Set-Content -Path (Join-Path $stateDir 'watchdog.env.example') -Value $watchdogEnvExample -Encoding UTF8
-  Write-Host "[OK] Created $aiSessionsDir\{state,digests,archive}, README.md, and watchdog.env.example"
+  if (-not (Test-Path $accountsExamplePath)) {
+    Set-Content -Path $accountsExamplePath -Value $accountsExample -Encoding UTF8
+    Write-Host "[OK] Seeded $accountsExamplePath"
+  }
+  Write-Host "[OK] Ensured $aiSessionsDir\{state,digests,handoffs,archive} and watchdog.env.example"
 } else {
-  Write-Host "[DRY-RUN] Would create $aiSessionsDir\{state,digests,archive}, README.md, and watchdog.env.example"
+  Write-Host "[DRY-RUN] Would ensure $aiSessionsDir\{state,digests,handoffs,archive} and watchdog.env.example"
+  if (-not (Test-Path $readmePath)) {
+    Write-Host "[DRY-RUN] Would create $readmePath"
+  } else {
+    Write-Host "[DRY-RUN] Would keep existing $readmePath"
+  }
+  if (-not (Test-Path $accountsExamplePath)) {
+    Write-Host "[DRY-RUN] Would seed $accountsExamplePath"
+  }
 }
 
 # 3. Relocate Cortex home safely if not already moved
@@ -120,7 +183,7 @@ if ($Apply) {
   $action = New-ScheduledTaskAction -Execute $wscriptExe -Argument "//B //NoLogo `"$runHiddenVbs`" powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand $encodedCmd"
   $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 15) -RepetitionDuration (New-TimeSpan -Days 3650)
   $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -MultipleInstances IgnoreNew -Hidden
-  Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Description 'Zero-token incremental AI session ingestion and digest rollup for Astral Cortex.' -Force | Out-Null
+  Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Description 'Zero-token incremental AI session ingestion and cortex digest rollup (handoff-pack.md, workspace-index.md) for Astral Cortex.' -Force | Out-Null
   Write-Host "[OK] Registered zero-flash Scheduled Task: $taskName (every 15 min)"
 
   # 4b. Register resident silent Astral Telemetry Watchdog daemon (0 console flashes, 0 per-minute process spawns)

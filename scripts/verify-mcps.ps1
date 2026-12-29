@@ -113,7 +113,7 @@ foreach ($cfgPath in @(
 )) {
   if (Test-Path $cfgPath) {
     foreach ($line in Get-Content $cfgPath) {
-      if ($line -match '^\s*(ASTRAL_ROUTER_PUBLIC_HOST|HUB_PUBLIC_HOST)\s*=\s*(\S+)\s*$') {
+      if ($line -match '^\s*(ASTRAL_ROUTER_PUBLIC_HOST|ASTRAL_BRIDGE_PUBLIC_HOST|HUB_PUBLIC_HOST)\s*=\s*(\S+)\s*$') {
         $cloudHealthUrls += "https://$($Matches[2].Trim('"').Trim("'"))/health"
       } elseif ($line -match '^\s*(ASTRAL_CORTEX_CLOUD_URL|ASTRAL_ROUTER_CLOUD_URL)\s*=\s*(\S+)\s*$') {
         $cloudHealthUrls += "$($Matches[2].Trim('"').Trim("'").TrimEnd('/'))/health"
@@ -145,7 +145,7 @@ if ($env:ASTRAL_AUDIT_EXTRA_TERMS) {
 }
 $forbiddenContentRe = ($forbiddenPatterns -join '|')
 
-foreach ($repoName in @('cortex', 'router', 'mcps')) {
+foreach ($repoName in @('cortex', 'router', 'mcps', 'contracts')) {
   $repoDir = Join-Path $astralRoot $repoName
   if (-not (Test-Path (Join-Path $repoDir '.git'))) { continue }
   $tracked = & git -C $repoDir ls-files

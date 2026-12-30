@@ -4,10 +4,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
+  EMERGENCY_WAL_BYTES,
+  EXPLORATION_RATE,
+  HALF_LIFE_DAYS,
   HEARTBEAT_MAX_AGE_MS,
   INGEST_INTERVAL_MS,
+  LEARNING_MAX_GAIN,
   MAINTENANCE_INTERVAL_MS,
+  MAX_SELF_LEARNING_BYTES,
+  IdleWalLearner,
   acquireWatchdogLock,
+  clampGain,
+  decayGain,
   defaultRunIngestCycle,
   isHeartbeatFresh,
   readHeartbeat,
@@ -15,6 +23,7 @@ import {
   releaseWatchdogLock,
   runWatchdogPass,
   sanitizeMessage,
+  updateSelfLearningState,
   writeHeartbeat,
 } from "./astral-watchdog.mjs";
 
@@ -546,6 +555,327 @@ describe("Astral Telemetry Watchdog", () => {
       // 15 min later: retries after backoff window
       await runWatchdogPass(base(t0 + INGEST_INTERVAL_MS));
       assert.equal(maintainCalls, 2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("clamps IdleWalLearner gain within [-0.20, +0.20] and decays with 10-day half-life", () => {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const t0 = Date.parse("2026-12-30T10:00:00Z");
+    const learner = new IdleWalLearner();
+
+    // 20 consecutive high-load / failure ticks must clamp strictly at +0.20
+    for (let i = 0; i < 20; i++) {
+      learner.recordSample({
+        ts: t0 + i * 60_000,
+        cpuPct: 95,
+        walBytes: (i + 1) * 1024 * 1024,
+        onAc: false,
+        batteryPct: 15,
+        failed: true,
+      });
+      assert.ok(learner.adaptiveGain >= -LEARNING_MAX_GAIN && learner.adaptiveGain <= LEARNING_MAX_GAIN);
+    }
+    assert.equal(learner.adaptiveGain, LEARNING_MAX_GAIN);
+    assert.equal(clampGain(0.99), LEARNING_MAX_GAIN);
+    assert.equal(clampGain(-0.99), -LEARNING_MAX_GAIN);
+    assert.equal(learner.effectiveWalThresholdBytes(32 * 1024 * 1024), Math.round(32 * 1024 * 1024 * 1.2));
+
+    // Exponential half-life decay over 10, 20, and 30 simulated days
+    assert.equal(decayGain(0.20, 10 * DAY_MS), 0.10);
+    assert.equal(decayGain(0.20, 20 * DAY_MS), 0.05);
+    assert.equal(decayGain(0.20, 30 * DAY_MS), 0.025);
+    // Custom halfLifeDays clamps to [7, 14] and defaults to 10 if non-finite
+    assert.equal(decayGain(0.20, 7 * DAY_MS, 2), 0.10);
+    assert.equal(decayGain(0.20, 7 * DAY_MS, 0), 0.10);
+    assert.equal(decayGain(0.20, 7 * DAY_MS, -5), 0.10);
+    assert.equal(decayGain(0.20, 14 * DAY_MS, 30), 0.10);
+    assert.equal(decayGain(0.20, 10 * DAY_MS, NaN), 0.10);
+    assert.equal(decayGain(0.20, 10 * DAY_MS, Infinity), 0.10);
+    const tEnd = t0 + 19 * 60_000;
+    assert.equal(learner.decay(tEnd + 10 * DAY_MS), 0.10);
+    assert.equal(learner.decay(tEnd + 20 * DAY_MS), 0.05);
+    assert.equal(learner.decay(tEnd + 30 * DAY_MS), 0.025);
+
+    // 20+ consecutive idle ticks clamp strictly at -0.20
+    const idleLearner = new IdleWalLearner();
+    for (let i = 0; i < 30; i++) {
+      idleLearner.recordSample({ ts: t0 + i * 60_000, cpuPct: 5, walBytes: 0, onAc: true, batteryPct: 100 });
+    }
+    assert.equal(idleLearner.adaptiveGain, -LEARNING_MAX_GAIN);
+
+    // Round-trip persistence & checkpoint reset safety on WAL growth slope
+    const restored = new IdleWalLearner(JSON.parse(JSON.stringify(learner.toJSON())));
+    assert.equal(restored.hourly.length, 24);
+    assert.ok(restored.computeWalGrowthKbPerMin() > 0);
+    restored.recordSample({ ts: tEnd + 31 * DAY_MS, cpuPct: 10, walBytes: 0 });
+    assert.equal(restored.computeWalGrowthKbPerMin(), 0);
+  });
+
+  it("defers heavy maintenance on high CPU, low battery, or busy hour unless emergency WAL or 8% probe fires", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "astral-watchdog-defer-"));
+    try {
+      const t0 = Date.parse("2026-12-30T14:00:00Z"); // UTC hour 14
+      const learner = new IdleWalLearner();
+
+      // High CPU defers when rng >= 0.08
+      const dCpu = learner.shouldDeferMaintenance({ ts: t0, cpuPct: 92, onAc: true, batteryPct: 100, walBytes: 10 * 1024 * 1024, rng: () => 0.5 });
+      assert.equal(dCpu.defer, true);
+      assert.equal(dCpu.reason, "high_cpu");
+      assert.equal(dCpu.exploration, false);
+
+      // Low battery defers when rng >= 0.08
+      const dBat = learner.shouldDeferMaintenance({ ts: t0, cpuPct: 20, onAc: false, batteryPct: 18, walBytes: 10 * 1024 * 1024, rng: () => 0.5 });
+      assert.equal(dBat.defer, true);
+      assert.equal(dBat.reason, "low_battery");
+
+      // Busy hour learned from observed samples defers cleanly
+      for (let i = 0; i < 4; i++) {
+        learner.recordSample({ ts: t0 + i * 60_000, cpuPct: 70, walBytes: 1024 });
+      }
+      assert.equal(learner.classifyHour(14), "busy");
+      const dBusy = learner.shouldDeferMaintenance({ ts: t0 + 5 * 60_000, cpuPct: 25, onAc: true, batteryPct: 100, walBytes: 1024, rng: () => 0.5 });
+      assert.equal(dBusy.defer, true);
+      assert.equal(dBusy.reason, "busy_hour");
+
+      // Emergency WAL ceiling (120 MB >= 96 MB) overrides deferral immediately
+      const dEmerg = learner.shouldDeferMaintenance({ ts: t0, cpuPct: 92, onAc: false, batteryPct: 18, walBytes: 120 * 1024 * 1024, rng: () => 0.99 });
+      assert.equal(dEmerg.defer, false);
+      assert.equal(dEmerg.reason, "emergency_wal_ceiling");
+      assert.ok(120 * 1024 * 1024 >= EMERGENCY_WAL_BYTES);
+
+      // High WAL growth slope (>= 1024 KB/min) also overrides deferral
+      const dSlope = learner.shouldDeferMaintenance({ ts: t0, cpuPct: 92, onAc: false, batteryPct: 18, walBytes: 10 * 1024 * 1024, walGrowthKbPerMin: 1500, rng: () => 0.99 });
+      assert.equal(dSlope.defer, false);
+      assert.equal(dSlope.reason, "emergency_wal_ceiling");
+
+      // 8% exploration probe breaks deferral (zero starvation)
+      const dProbe = learner.shouldDeferMaintenance({ ts: t0, cpuPct: 92, onAc: false, batteryPct: 18, walBytes: 1024, rng: () => EXPLORATION_RATE - 0.01 });
+      assert.equal(dProbe.defer, false);
+      assert.equal(dProbe.reason, "exploration_probe");
+      assert.equal(dProbe.exploration, true);
+      assert.equal(learner.deferredCount, 3);
+
+      // End-to-end inside runWatchdogPass: defers under high CPU, runs on emergency WAL
+      let maintainCalls = 0;
+      const fakeDb = join(dir, "cortex.sqlite");
+      writeFileSync(fakeDb, "", "utf8");
+      const base = (nowMs, extra = {}) => ({
+        nowMs,
+        stateDir: dir,
+        node: "test-node",
+        ownedIngest: true,
+        cortexDbPath: fakeDb,
+        envCfg: {},
+        bridgeEnv: {},
+        routerEnv: {},
+        sleep: async () => {},
+        rng: () => 0.5,
+        getSystemLoad: () => ({ cpuPct: 92, onAc: true, batteryPct: 100 }),
+        httpProbe: async (url) => url.includes("8788")
+          ? { up: true, latency_ms: 5, body: { name: "astral-bridge", router_proxy: { breaker: { state: "closed", failures: 0 } } } }
+          : { up: true, latency_ms: 4, body: { name: "astral-router" } },
+        runCortex: (cmd) => {
+          if (cmd[0] === "status") return { counts: { total: 1 }, reading_off: false, writing_off: false, index_path: fakeDb };
+          if (cmd[0] === "maintain") {
+            maintainCalls++;
+            return { db_bytes: 1000, wal_bytes: 100, quick_check: { ok: true }, artifact_count: 1 };
+          }
+          return { accuracy_ok: true, chains_valid: true, engrams_total: 1, engrams_kept: 0, engrams_saved: 1, files_tracked: 1, subagents_tracked: 0, parse_errors_24h: 0, by_source: {}, issues: [] };
+        },
+        restartTask: () => {},
+        sendToast: () => {},
+        postJson: async () => true,
+        ...extra,
+      });
+
+      const rDefer = await runWatchdogPass(base(t0));
+      assert.equal(maintainCalls, 0);
+      assert.equal(rDefer.maintainDecision.defer, true);
+      assert.equal(rDefer.maintainDecision.reason, "high_cpu");
+
+      // Low battery defers via runWatchdogPass
+      const rBat = await runWatchdogPass(base(t0 + 60_000, {
+        getSystemLoad: () => ({ cpuPct: 15, onAc: false, batteryPct: 18 }),
+      }));
+      assert.equal(maintainCalls, 0);
+      assert.equal(rBat.maintainDecision.defer, true);
+      assert.equal(rBat.maintainDecision.reason, "low_battery");
+
+      // Exploration probe fires cleanly inside runWatchdogPass
+      const rProbe = await runWatchdogPass(base(t0 + 120_000, {
+        rng: () => 0.01,
+      }));
+      assert.equal(maintainCalls, 1);
+      assert.equal(rProbe.maintainDecision.reason, "exploration_probe");
+
+      // Emergency WAL (>= 96 MB) runs immediately even with high CPU & rng = 0.99
+      writeFileSync(`${fakeDb}-wal`, Buffer.alloc(120 * 1024 * 1024));
+      const rEmerg = await runWatchdogPass(base(t0 + INGEST_INTERVAL_MS + 180_000, {
+        rng: () => 0.99,
+      }));
+      assert.equal(maintainCalls, 2);
+      assert.equal(rEmerg.maintainDecision.reason, "emergency_wal_ceiling");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("updates self-learning-state.json atomically under 2048 bytes in 7-day shadow-log mode preserving other layers", () => {
+    const dir = mkdtempSync(join(tmpdir(), "astral-watchdog-meta-"));
+    try {
+      const metaPath = join(dir, "self-learning-state.json");
+      const t0 = Date.parse("2026-12-30T12:00:00Z");
+
+      // Seed existing layers from cortex & router
+      writeFileSync(metaPath, JSON.stringify({
+        schema_version: "1.0.0",
+        mode: "shadow-log",
+        auto_apply: false,
+        shadow_started_at: new Date(t0).toISOString(),
+        shadow_until: new Date(t0 + 7 * 24 * 60 * 60 * 1000).toISOString(),
+        layers: {
+          cortex: { gain: 0.05, kept_ratio: 0.12 },
+          router: { exploration_hits: 3, mean_rank_delta: 0.02 },
+        },
+      }), "utf8");
+
+      updateSelfLearningState(metaPath, {
+        nowMs: t0 + 15 * 60_000,
+        watchdog: {
+          quiet_hours: [1, 2, 3, 4],
+          wal_growth_kb_min: 12.4,
+          adaptive_gain: 0.75, // must clamp to 0.2
+          deferred_count: 5,
+        },
+        breaker: { state: "closed", failures: 0, note: "ok D:\\Users\\example\\file.txt" },
+      });
+
+      const raw = readFileSync(metaPath, "utf8");
+      const byteLen = Buffer.byteLength(raw, "utf8");
+      assert.ok(byteLen < MAX_SELF_LEARNING_BYTES, `Expected < 2048 bytes, got ${byteLen}`);
+      assert.ok(!raw.includes("D:\\Users\\example"), "Must sanitize breaker strings");
+
+      const parsed = JSON.parse(raw);
+      assert.equal(parsed.mode, "shadow-log");
+      assert.equal(parsed.auto_apply, false);
+      assert.equal(parsed.verified_by_eval_golden, false);
+      assert.equal(parsed.shadow_started_at, new Date(t0).toISOString());
+      assert.equal(parsed.shadow_until, new Date(t0 + 7 * 24 * 60 * 60 * 1000).toISOString());
+      assert.deepEqual(parsed.bounds, {
+        max_gain: LEARNING_MAX_GAIN,
+        half_life_days: HALF_LIFE_DAYS,
+        exploration_rate: EXPLORATION_RATE,
+      });
+      assert.deepEqual(parsed.layers.cortex, { gain: 0.05, kept_ratio: 0.12 });
+      assert.deepEqual(parsed.layers.router, { exploration_hits: 3, mean_rank_delta: 0.02 });
+      assert.deepEqual(parsed.layers.watchdog, {
+        quiet_hours: [1, 2, 3, 4],
+        wal_growth_kb_min: 12.4,
+        adaptive_gain: LEARNING_MAX_GAIN,
+        deferred_count: 5,
+      });
+      assert.equal(parsed.layers.bridge.breaker.state, "closed");
+      assert.equal(parsed.layers.bridge.breaker.failures, 0);
+
+      // Oversized external layer payload must still enforce < 2048 byte ceiling
+      writeFileSync(metaPath, JSON.stringify({
+        layers: { bloated: { text: "x".repeat(4000) } },
+      }), "utf8");
+      updateSelfLearningState(metaPath, {
+        nowMs: t0,
+        watchdog: { quiet_hours: [0, 1, 2], wal_growth_kb_min: 0, adaptive_gain: 0, deferred_count: 0 },
+      });
+      const trimmedRaw = readFileSync(metaPath, "utf8");
+      assert.ok(Buffer.byteLength(trimmedRaw, "utf8") < MAX_SELF_LEARNING_BYTES);
+      const trimmed = JSON.parse(trimmedRaw);
+      assert.equal(trimmed.auto_apply, false);
+      assert.equal(trimmed.layers.watchdog.deferred_count, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves nested per-target Bridge /health router_proxy.breaker snapshots under 2048 bytes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "astral-watchdog-nested-breaker-"));
+    try {
+      const t0 = Date.parse("2026-12-30T13:00:00Z");
+      const metaPath = join(dir, "self-learning-state.json");
+      const nestedBreaker = {
+        router: {
+          target: "router",
+          state: "closed",
+          consecutiveFailures: 0,
+          p95LatencyMs: 12,
+          adaptiveGain: 0,
+          earlyWarning: false,
+        },
+        cortex: {
+          target: "cortex",
+          state: "open",
+          consecutiveFailures: 3,
+          p95LatencyMs: 420,
+          adaptiveGain: -0.15,
+          earlyWarning: true,
+        },
+      };
+
+      // Direct updateSelfLearningState check
+      updateSelfLearningState(metaPath, {
+        nowMs: t0,
+        watchdog: { quiet_hours: [1, 2, 3], wal_growth_kb_min: 4.5, adaptive_gain: 0.05, deferred_count: 1 },
+        breaker: nestedBreaker,
+      });
+      const directRaw = readFileSync(metaPath, "utf8");
+      const directBytes = Buffer.byteLength(directRaw, "utf8");
+      assert.ok(directBytes < MAX_SELF_LEARNING_BYTES, `Expected < 2048 bytes, got ${directBytes}`);
+      const direct = JSON.parse(directRaw);
+      assert.deepEqual(direct.layers.bridge.breaker, {
+        router: { state: "closed", consecutiveFailures: 0, p95LatencyMs: 12, adaptiveGain: 0, earlyWarning: false },
+        cortex: { state: "open", consecutiveFailures: 3, p95LatencyMs: 420, adaptiveGain: -0.15, earlyWarning: true },
+      });
+
+      // End-to-end runWatchdogPass check with real Bridge /health payload
+      const passDir = join(dir, "pass");
+      mkdirSync(passDir, { recursive: true });
+      await runWatchdogPass({
+        nowMs: t0 + 60_000,
+        stateDir: passDir,
+        node: "test-node",
+        ownedIngest: true,
+        forceMetaLoop: true,
+        envCfg: {},
+        bridgeEnv: {},
+        routerEnv: {},
+        sleep: async () => {},
+        httpProbe: async (url) => url.includes("8788")
+          ? { up: true, latency_ms: 8, body: { name: "astral-bridge", router_proxy: { breaker: nestedBreaker } } }
+          : { up: true, latency_ms: 5, body: { name: "astral-router" } },
+        runCortex: (cmd) => {
+          if (cmd[0] === "status") return { counts: { total: 10 }, reading_off: false, writing_off: false };
+          if (cmd[0] === "maintain") return { db_bytes: 1000, wal_bytes: 100, quick_check: { ok: true }, artifact_count: 1 };
+          return { accuracy_ok: true, chains_valid: true, engrams_total: 10, engrams_kept: 1, engrams_saved: 9, files_tracked: 2, subagents_tracked: 0, parse_errors_24h: 0, by_source: {}, issues: [] };
+        },
+        restartTask: () => {},
+        sendToast: () => {},
+        postJson: async () => true,
+      });
+
+      const passRaw = readFileSync(join(passDir, "self-learning-state.json"), "utf8");
+      const passBytes = Buffer.byteLength(passRaw, "utf8");
+      assert.ok(passBytes < MAX_SELF_LEARNING_BYTES, `Expected < 2048 bytes, got ${passBytes}`);
+      const passDoc = JSON.parse(passRaw);
+      assert.equal(passDoc.layers.bridge.breaker.router.state, "closed");
+      assert.equal(passDoc.layers.bridge.breaker.router.consecutiveFailures, 0);
+      assert.equal(passDoc.layers.bridge.breaker.router.p95LatencyMs, 12);
+      assert.equal(passDoc.layers.bridge.breaker.router.adaptiveGain, 0);
+      assert.equal(passDoc.layers.bridge.breaker.router.earlyWarning, false);
+      assert.equal(passDoc.layers.bridge.breaker.cortex.state, "open");
+      assert.equal(passDoc.layers.bridge.breaker.cortex.consecutiveFailures, 3);
+      assert.equal(passDoc.layers.bridge.breaker.cortex.p95LatencyMs, 420);
+      assert.equal(passDoc.layers.bridge.breaker.cortex.adaptiveGain, -0.15);
+      assert.equal(passDoc.layers.bridge.breaker.cortex.earlyWarning, true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

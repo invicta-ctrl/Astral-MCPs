@@ -4,7 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { hostname } from "node:os";
+import { cpus, hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -24,6 +24,17 @@ export const INGEST_INTERVAL_MS = 15 * 60 * 1000;
 export const MAINTENANCE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export const HEARTBEAT_MAX_AGE_MS = 5 * 60 * 1000;
 const WAL_THRESHOLD_BYTES = 32 * 1024 * 1024; // 32 MB
+export const LEARNING_MAX_GAIN = 0.20;
+export const HALF_LIFE_DAYS = 10;
+export const EXPLORATION_RATE = 0.08;
+export const SHADOW_DAYS = 7;
+export const MAX_SELF_LEARNING_BYTES = 2048;
+export const EMERGENCY_WAL_MB = 96;
+export const EMERGENCY_WAL_BYTES = EMERGENCY_WAL_MB * 1024 * 1024;
+export const EMERGENCY_WAL_GROWTH_KB_PER_MIN = 1024;
+export const HIGH_CPU_PCT = 80;
+export const LOW_BATTERY_PCT = 25;
+const MAX_WAL_SAMPLES = 24;
 const MAX_LATENCY_SAMPLES = 60;
 const INGEST_STALE_MS = 45 * 60 * 1000;
 const LOCK_STALE_MS = 5 * 60 * 1000;
@@ -532,6 +543,395 @@ export function saveWatchdogState(stateFile, state) {
   renameSync(tmp, stateFile);
 }
 
+/** Clamps adaptive learning gain strictly to [-LEARNING_MAX_GAIN, +LEARNING_MAX_GAIN]. */
+export function clampGain(gain) {
+  if (typeof gain !== "number" || !Number.isFinite(gain)) return 0;
+  return Math.max(-LEARNING_MAX_GAIN, Math.min(LEARNING_MAX_GAIN, Math.round(gain * 10000) / 10000));
+}
+
+/** Neutral exponential half-life decay toward 0.0 (half-life clamped to [7, 14] days, default 10). */
+export function decayGain(gain, elapsedMs, halfLifeDays = HALF_LIFE_DAYS) {
+  if (typeof gain !== "number" || !Number.isFinite(gain) || typeof elapsedMs !== "number" || !Number.isFinite(elapsedMs) || elapsedMs <= 0) {
+    return clampGain(gain);
+  }
+  const safeHalfLife = typeof halfLifeDays === "number" && Number.isFinite(halfLifeDays)
+    ? Math.max(7, Math.min(14, halfLifeDays))
+    : HALF_LIFE_DAYS;
+  const factor = Math.pow(0.5, elapsedMs / (safeHalfLife * DAY_MS));
+  return clampGain(gain * factor);
+}
+
+let prevCpuTotals = null;
+
+function readCpuSnapshot() {
+  const list = cpus();
+  let idle = 0;
+  let total = 0;
+  for (const c of list) {
+    const t = c.times;
+    idle += t.idle;
+    total += t.user + t.nice + t.sys + t.idle + t.irq;
+  }
+  return { idle, total };
+}
+
+/** Lightweight non-blocking CPU delta probe; defaults safely to AC power on desktops without WMI spawns. */
+export function defaultGetSystemLoad() {
+  try {
+    const cur = readCpuSnapshot();
+    let cpuPct = 0;
+    if (prevCpuTotals && cur.total > prevCpuTotals.total) {
+      const dTotal = cur.total - prevCpuTotals.total;
+      const dIdle = Math.max(0, cur.idle - prevCpuTotals.idle);
+      cpuPct = Math.round((1 - dIdle / dTotal) * 100);
+    }
+    prevCpuTotals = cur;
+    return { cpuPct: Math.max(0, Math.min(100, cpuPct)), onAc: true, batteryPct: 100 };
+  } catch {
+    return { cpuPct: 0, onAc: true, batteryPct: 100 };
+  }
+}
+
+function normalizeHourlySlots(raw) {
+  const slots = Array.from({ length: 24 }, () => [0, 0]);
+  if (!Array.isArray(raw)) return slots;
+  for (let h = 0; h < 24; h++) {
+    const entry = raw[h];
+    if (Array.isArray(entry) && entry.length >= 2) {
+      const avg = Number(entry[0]);
+      const n = Number(entry[1]);
+      if (Number.isFinite(avg) && Number.isFinite(n) && n > 0) {
+        slots[h] = [Math.max(0, Math.min(100, Math.round(avg * 10) / 10)), Math.min(24, Math.floor(n))];
+      }
+    }
+  }
+  return slots;
+}
+
+function normalizeWalSamples(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const entry of raw) {
+    if (Array.isArray(entry) && entry.length >= 2) {
+      const ts = Number(entry[0]);
+      const bytes = Number(entry[1]);
+      if (Number.isFinite(ts) && ts > 0 && Number.isFinite(bytes) && bytes >= 0) {
+        out.push([Math.floor(ts), Math.floor(bytes)]);
+      }
+    }
+  }
+  return out.slice(-MAX_WAL_SAMPLES);
+}
+
+/**
+ * Bounded Idle-Window & WAL-Growth Learner.
+ * Persists a compact 24-hour UTC CPU histogram and rolling WAL samples inside watchdog-state.json.
+ */
+export class IdleWalLearner {
+  constructor(saved = null) {
+    const src = saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+    this.hourly = normalizeHourlySlots(src.hourly);
+    this.walSamples = normalizeWalSamples(src.wal_samples);
+    this.adaptiveGain = clampGain(src.adaptive_gain ?? 0);
+    this.lastGainTs = typeof src.last_gain_ts === "number" && Number.isFinite(src.last_gain_ts) && src.last_gain_ts > 0
+      ? Math.floor(src.last_gain_ts)
+      : 0;
+    this.deferredCount = toCount(src.deferred_count);
+    this.lastDecision = src.last_decision && typeof src.last_decision === "object" ? src.last_decision : null;
+  }
+
+  decay(ts = Date.now()) {
+    if (this.lastGainTs > 0 && ts > this.lastGainTs) {
+      this.adaptiveGain = decayGain(this.adaptiveGain, ts - this.lastGainTs);
+      this.lastGainTs = Math.floor(ts);
+    } else if (this.lastGainTs === 0 && Number.isFinite(ts) && ts > 0) {
+      this.lastGainTs = Math.floor(ts);
+    }
+    return this.adaptiveGain;
+  }
+
+  recordSample({ ts = Date.now(), cpuPct = 0, walBytes = 0, onAc = true, batteryPct = 100, failed = false } = {}) {
+    const safeTs = Math.floor(Number.isFinite(ts) ? ts : Date.now());
+    this.decay(safeTs);
+
+    const safeCpu = Math.max(0, Math.min(100, Number.isFinite(cpuPct) ? cpuPct : 0));
+    const hour = new Date(safeTs).getUTCHours();
+    const [prevAvg, prevN] = this.hourly[hour];
+    const weight = Math.min(24, prevN + 1);
+    const nextAvg = Math.round((((prevAvg * (weight - 1)) + safeCpu) / weight) * 10) / 10;
+    this.hourly[hour] = [nextAvg, weight];
+
+    const safeWal = Number.isFinite(walBytes) && walBytes >= 0 ? Math.floor(walBytes) : 0;
+    const prevSample = this.walSamples[this.walSamples.length - 1];
+    if (!prevSample || safeTs > prevSample[0] || safeWal !== prevSample[1]) {
+      this.walSamples.push([safeTs, safeWal]);
+      if (this.walSamples.length > MAX_WAL_SAMPLES) {
+        this.walSamples = this.walSamples.slice(-MAX_WAL_SAMPLES);
+      }
+    }
+
+    const highLoad = safeCpu >= HIGH_CPU_PCT || (!onAc && batteryPct <= LOW_BATTERY_PCT) || Boolean(failed);
+    if (highLoad) {
+      this.adaptiveGain = clampGain(this.adaptiveGain + 0.025);
+    } else if (safeCpu < 35 && onAc) {
+      this.adaptiveGain = clampGain(this.adaptiveGain - 0.01);
+    }
+    this.lastGainTs = safeTs;
+  }
+
+  computeWalGrowthKbPerMin() {
+    if (this.walSamples.length < 2) return 0;
+    const latest = this.walSamples[this.walSamples.length - 1];
+    let earliest = latest;
+    for (let i = this.walSamples.length - 2; i >= 0; i--) {
+      const s = this.walSamples[i];
+      if (s[1] > latest[1]) break; // stop at prior checkpoint reset
+      earliest = s;
+    }
+    const dtMin = (latest[0] - earliest[0]) / 60_000;
+    if (dtMin <= 0) return 0;
+    const dKb = Math.max(0, (latest[1] - earliest[1]) / 1024);
+    return Math.round((dKb / dtMin) * 10) / 10;
+  }
+
+  classifyHour(hour) {
+    const h = ((Math.floor(hour) % 24) + 24) % 24;
+    const [avg, n] = this.hourly[h];
+    if (n < 2) return "quiet";
+    if (avg >= 60) return "busy";
+    const observed = this.hourly.filter(([, count]) => count > 0);
+    if (observed.length >= 4) {
+      const mean = observed.reduce((sum, [a]) => sum + a, 0) / observed.length;
+      if (avg >= Math.max(35, mean * 1.25)) return "busy";
+    }
+    return "quiet";
+  }
+
+  getQuietHours() {
+    const out = [];
+    for (let h = 0; h < 24; h++) {
+      if (this.hourly[h][1] > 0 && this.classifyHour(h) === "quiet") {
+        out.push(h);
+      }
+    }
+    return out;
+  }
+
+  effectiveWalThresholdBytes(baseBytes = WAL_THRESHOLD_BYTES) {
+    return Math.round(baseBytes * (1 + clampGain(this.adaptiveGain)));
+  }
+
+  shouldDeferMaintenance({
+    ts = Date.now(),
+    cpuPct = 0,
+    onAc = true,
+    batteryPct = 100,
+    walBytes = 0,
+    walGrowthKbPerMin = null,
+    rng = Math.random,
+  } = {}) {
+    const safeTs = Math.floor(Number.isFinite(ts) ? ts : Date.now());
+    const effectiveGain = this.lastGainTs > 0 && safeTs > this.lastGainTs
+      ? decayGain(this.adaptiveGain, safeTs - this.lastGainTs)
+      : clampGain(this.adaptiveGain);
+    const growth = typeof walGrowthKbPerMin === "number" && Number.isFinite(walGrowthKbPerMin)
+      ? Math.max(0, Math.round(walGrowthKbPerMin * 10) / 10)
+      : this.computeWalGrowthKbPerMin();
+    const safeWal = Number.isFinite(walBytes) && walBytes >= 0 ? walBytes : 0;
+    const walMb = Math.round((safeWal / (1024 * 1024)) * 100) / 100;
+    const hour = new Date(safeTs).getUTCHours();
+    const hourClass = this.classifyHour(hour);
+
+    const base = {
+      hour,
+      hour_class: hourClass,
+      wal_mb: walMb,
+      wal_growth_kb_min: growth,
+      cpu_pct: Math.max(0, Math.min(100, Math.round(cpuPct))),
+      on_ac: Boolean(onAc),
+      battery_pct: Math.max(0, Math.min(100, Math.round(batteryPct))),
+      adaptive_gain: effectiveGain,
+    };
+
+    // Hard safety ceiling always runs immediately (never defers).
+    if (safeWal >= EMERGENCY_WAL_BYTES || growth >= EMERGENCY_WAL_GROWTH_KB_PER_MIN) {
+      this.lastDecision = { defer: false, reason: "emergency_wal_ceiling", exploration: false, ...base };
+      return this.lastDecision;
+    }
+
+    const highCpu = cpuPct >= HIGH_CPU_PCT;
+    const lowBattery = !onAc && batteryPct <= LOW_BATTERY_PCT;
+    const busyHour = hourClass === "busy";
+    if (highCpu || lowBattery || busyHour) {
+      const deferredReason = highCpu ? "high_cpu" : lowBattery ? "low_battery" : "busy_hour";
+      const roll = typeof rng === "function" ? rng() : Math.random();
+      if (roll < EXPLORATION_RATE) {
+        this.lastDecision = { defer: false, reason: "exploration_probe", deferred_reason: deferredReason, exploration: true, ...base };
+        return this.lastDecision;
+      }
+      this.deferredCount += 1;
+      this.lastDecision = { defer: true, reason: deferredReason, exploration: false, ...base };
+      return this.lastDecision;
+    }
+
+    this.lastDecision = { defer: false, reason: "ok", exploration: false, ...base };
+    return this.lastDecision;
+  }
+
+  summary() {
+    return {
+      quiet_hours: this.getQuietHours(),
+      wal_growth_kb_min: this.computeWalGrowthKbPerMin(),
+      adaptive_gain: clampGain(this.adaptiveGain),
+      deferred_count: this.deferredCount,
+    };
+  }
+
+  toJSON() {
+    return {
+      hourly: this.hourly,
+      wal_samples: this.walSamples,
+      adaptive_gain: clampGain(this.adaptiveGain),
+      last_gain_ts: this.lastGainTs,
+      deferred_count: this.deferredCount,
+      last_decision: this.lastDecision,
+    };
+  }
+}
+
+const BREAKER_TARGET_FIELDS = ["state", "consecutiveFailures", "p95LatencyMs", "adaptiveGain", "earlyWarning"];
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function sanitizeBreakerPrimitive(v) {
+  if (typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v))) return v;
+  if (typeof v === "string") return sanitizeMessage(v, 48);
+  if (v === null) return null;
+  return undefined;
+}
+
+function sanitizeBreaker(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(raw).slice(0, 8)) {
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const targetKey = String(k).toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 24);
+      if (!targetKey || FORBIDDEN_KEYS.has(targetKey)) continue;
+      const targetOut = {};
+      for (const field of BREAKER_TARGET_FIELDS) {
+        if (!Object.hasOwn(v, field)) continue;
+        const cleanVal = sanitizeBreakerPrimitive(v[field]);
+        if (cleanVal !== undefined) targetOut[field] = cleanVal;
+      }
+      if (Object.keys(targetOut).length > 0) out[targetKey] = targetOut;
+      continue;
+    }
+    const key = String(k).replace(/[^A-Za-z0-9_]/g, "").slice(0, 24);
+    if (!key || FORBIDDEN_KEYS.has(key)) continue;
+    const cleanVal = sanitizeBreakerPrimitive(v);
+    if (cleanVal !== undefined) out[key] = cleanVal;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * Atomically updates self-learning-state.json (< 2 KB strict budget), preserving other layer
+ * summaries and defaulting strictly to a 7-day shadow-log window with auto_apply: false.
+ */
+export function updateSelfLearningState(statePath, {
+  nowMs = Date.now(),
+  watchdog = {},
+  breaker = null,
+  layers = null,
+} = {}) {
+  const nowIso = new Date(nowMs).toISOString();
+  let existing = null;
+  if (existsSync(statePath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(statePath, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        existing = parsed;
+      }
+    } catch {
+      existing = null;
+    }
+  }
+
+  const shadowStartedAt = toIsoOrNull(existing?.shadow_started_at) ?? nowIso;
+  const shadowUntil = toIsoOrNull(existing?.shadow_until)
+    ?? new Date(Date.parse(shadowStartedAt) + SHADOW_DAYS * DAY_MS).toISOString();
+
+  const mergedLayers = {};
+  if (existing?.layers && typeof existing.layers === "object" && !Array.isArray(existing.layers)) {
+    for (const [k, v] of Object.entries(existing.layers)) {
+      if (k !== "watchdog" && v !== undefined && v !== null) mergedLayers[k] = v;
+    }
+  }
+  if (layers && typeof layers === "object" && !Array.isArray(layers)) {
+    for (const [k, v] of Object.entries(layers)) {
+      if (k !== "watchdog" && v !== undefined && v !== null) mergedLayers[k] = v;
+    }
+  }
+
+  mergedLayers.watchdog = {
+    quiet_hours: Array.isArray(watchdog.quiet_hours)
+      ? watchdog.quiet_hours.filter((h) => Number.isInteger(h) && h >= 0 && h <= 23).slice(0, 24)
+      : [],
+    wal_growth_kb_min: typeof watchdog.wal_growth_kb_min === "number" && Number.isFinite(watchdog.wal_growth_kb_min)
+      ? Math.max(0, Math.round(watchdog.wal_growth_kb_min * 10) / 10)
+      : 0,
+    adaptive_gain: clampGain(watchdog.adaptive_gain ?? 0),
+    deferred_count: toCount(watchdog.deferred_count),
+  };
+
+  const cleanBreaker = sanitizeBreaker(breaker);
+  if (cleanBreaker) {
+    const prevBridge = mergedLayers.bridge && typeof mergedLayers.bridge === "object" && !Array.isArray(mergedLayers.bridge)
+      ? mergedLayers.bridge
+      : {};
+    mergedLayers.bridge = { ...prevBridge, breaker: cleanBreaker };
+  }
+
+  const verified = existing?.verified_by_eval_golden === true;
+  const doc = {
+    schema_version: "1.0.0",
+    updated_at: nowIso,
+    mode: existing?.mode === "active" && verified ? "active" : "shadow-log",
+    auto_apply: existing?.auto_apply === true && verified,
+    shadow_started_at: shadowStartedAt,
+    shadow_until: shadowUntil,
+    verified_by_eval_golden: verified,
+    bounds: {
+      max_gain: LEARNING_MAX_GAIN,
+      half_life_days: HALF_LIFE_DAYS,
+      exploration_rate: EXPLORATION_RATE,
+    },
+    layers: mergedLayers,
+  };
+
+  let serialized = JSON.stringify(doc, null, 2) + "\n";
+  if (Buffer.byteLength(serialized, "utf8") >= MAX_SELF_LEARNING_BYTES) {
+    serialized = JSON.stringify(doc) + "\n";
+  }
+  if (Buffer.byteLength(serialized, "utf8") >= MAX_SELF_LEARNING_BYTES) {
+    for (const k of Object.keys(doc.layers)) {
+      if (k === "watchdog") continue;
+      if (Buffer.byteLength(serialized, "utf8") < MAX_SELF_LEARNING_BYTES) break;
+      delete doc.layers[k];
+      serialized = JSON.stringify(doc) + "\n";
+    }
+  }
+  if (Buffer.byteLength(serialized, "utf8") >= MAX_SELF_LEARNING_BYTES) {
+    doc.layers.watchdog.quiet_hours = doc.layers.watchdog.quiet_hours.slice(0, 6);
+    serialized = JSON.stringify(doc) + "\n";
+  }
+
+  mkdirSync(dirname(statePath), { recursive: true });
+  const tmp = `${statePath}.tmp-${process.pid}`;
+  writeFileSync(tmp, serialized, "utf8");
+  renameSync(tmp, statePath);
+  return doc;
+}
+
 function appendRotatedJsonl(filePath, obj) {
   mkdirSync(dirname(filePath), { recursive: true });
   if (existsSync(filePath) && statSync(filePath).size >= MAX_JSONL_BYTES) {
@@ -551,6 +951,7 @@ export async function runWatchdogPass(opts = {}) {
   const latestFile = join(stateDir, "telemetry-latest.json");
   const localDiagFile = join(stateDir, "telemetry-local.json");
   const jsonlFile = join(stateDir, "telemetry.jsonl");
+  const selfLearningFile = opts.selfLearningPath ?? join(stateDir, "self-learning-state.json");
   const envCfg = opts.envCfg ?? parseEnvFile(join(stateDir, "watchdog.env"));
 
   const bridgeEnv = opts.bridgeEnv ?? parseEnvFile(join(ASTRAL_ROOT, "bridge", ".env"));
@@ -563,9 +964,12 @@ export async function runWatchdogPass(opts = {}) {
   const sendToast = opts.sendToast ?? defaultSendToast;
   const postJson = opts.postJson ?? defaultPostJson;
   const countBusUnread = opts.countBusUnread ?? (() => defaultCountBusUnread(aiSessionsDir));
+  const getSystemLoad = opts.getSystemLoad ?? defaultGetSystemLoad;
+  const rng = opts.rng ?? Math.random;
   const sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
 
   const state = loadWatchdogState(stateFile);
+  const learner = new IdleWalLearner(state.learner);
   const transitions = [];
 
   const recordIncident = (service, severity, message, incState = "open") => {
@@ -774,12 +1178,20 @@ export async function runWatchdogPass(opts = {}) {
     }
   }
 
-  // Automated SQLite maintenance: daily or when WAL >= 32 MB
+  // Automated SQLite maintenance: daily or when WAL >= adaptive threshold (or emergency ceiling)
   const dbPath = opts.cortexDbPath ?? cortexStatus?.index_path ?? state.last_maintain?.db_path ?? null;
   let currentWalBytes = state.last_maintain?.wal_bytes_after ?? state.last_maintain?.wal_bytes ?? 0;
   if (dbPath && existsSync(`${dbPath}-wal`)) {
     try { currentWalBytes = statSync(`${dbPath}-wal`).size; } catch { /* ignore */ }
   }
+  const sysLoad = getSystemLoad() || { cpuPct: 0, onAc: true, batteryPct: 100 };
+  const safeCpuPct = typeof sysLoad.cpuPct === "number" && Number.isFinite(sysLoad.cpuPct) ? sysLoad.cpuPct : 0;
+  const safeOnAc = sysLoad.onAc !== false;
+  const safeBatteryPct = typeof sysLoad.batteryPct === "number" && Number.isFinite(sysLoad.batteryPct) ? sysLoad.batteryPct : 100;
+  learner.recordSample({ ts: nowMs, cpuPct: safeCpuPct, walBytes: currentWalBytes, onAc: safeOnAc, batteryPct: safeBatteryPct });
+
+  const effectiveWalThreshold = learner.effectiveWalThresholdBytes(WAL_THRESHOLD_BYTES);
+  const emergencyWal = currentWalBytes >= EMERGENCY_WAL_BYTES || learner.computeWalGrowthKbPerMin() >= EMERGENCY_WAL_GROWTH_KB_PER_MIN;
   const sinceMaintainMs = state.last_maintain_ms ? nowMs - state.last_maintain_ms : Infinity;
   const sinceMaintainAttemptMs = state.last_maintain_attempt_ms ? nowMs - state.last_maintain_attempt_ms : Infinity;
   const needMaintain =
@@ -787,8 +1199,19 @@ export async function runWatchdogPass(opts = {}) {
     || (sinceMaintainAttemptMs >= INGEST_INTERVAL_MS && (
       !state.last_maintain_ms
       || sinceMaintainMs >= MAINTENANCE_INTERVAL_MS
-      || (currentWalBytes >= WAL_THRESHOLD_BYTES && sinceMaintainMs >= INGEST_INTERVAL_MS)
+      || ((emergencyWal || currentWalBytes >= effectiveWalThreshold) && sinceMaintainMs >= INGEST_INTERVAL_MS)
     ));
+  let maintainDecision = null;
+  if (needMaintain && !opts.maintainResult && !opts.forceMaintenance) {
+    maintainDecision = learner.shouldDeferMaintenance({
+      ts: nowMs,
+      cpuPct: safeCpuPct,
+      onAc: safeOnAc,
+      batteryPct: safeBatteryPct,
+      walBytes: currentWalBytes,
+      rng,
+    });
+  }
   let maintain = state.last_maintain ?? null;
   if (opts.maintainResult) {
     maintain = opts.maintainResult;
@@ -799,9 +1222,9 @@ export async function runWatchdogPass(opts = {}) {
       transitions.push({ service: "cortex", from: "up", to: "down", message: "Cortex SQLite quick_check failed" });
       recordIncident("cortex", "critical", "Cortex SQLite quick_check failed", "open");
     }
-  } else if (needMaintain && !opts.deferMaintenance) {
+  } else if (needMaintain && !opts.deferMaintenance && !maintainDecision?.defer) {
     state.last_maintain_attempt_ms = nowMs;
-    const mArgs = currentWalBytes >= WAL_THRESHOLD_BYTES || opts.forceMaintenance ? ["maintain", "--force"] : ["maintain"];
+    const mArgs = currentWalBytes >= effectiveWalThreshold || emergencyWal || opts.forceMaintenance ? ["maintain", "--force"] : ["maintain"];
     const freshMaintain = useAsyncCortex ? await runCortexJsonAsync(mArgs, 60_000) : runCortex(mArgs);
     if (freshMaintain) {
       maintain = freshMaintain;
@@ -811,6 +1234,8 @@ export async function runWatchdogPass(opts = {}) {
         transitions.push({ service: "cortex", from: "up", to: "down", message: "Cortex SQLite quick_check failed" });
         recordIncident("cortex", "critical", "Cortex SQLite quick_check failed", "open");
       }
+    } else {
+      learner.recordSample({ ts: nowMs, cpuPct: safeCpuPct, walBytes: currentWalBytes, onAc: safeOnAc, batteryPct: safeBatteryPct, failed: true });
     }
   }
 
@@ -928,10 +1353,23 @@ export async function runWatchdogPass(opts = {}) {
   enforceSnapshotSize(snapshot);
 
   // Persist state & telemetry snapshots (strict 1.0.0 snapshot for Memoria; extended diagnostics local-only)
+  state.learner = learner.toJSON();
   saveWatchdogState(stateFile, state);
   mkdirSync(stateDir, { recursive: true });
   writeFileSync(latestFile, JSON.stringify(snapshot, null, 2) + "\n", "utf8");
   appendRotatedJsonl(jsonlFile, snapshot);
+
+  if (ingestResultApplied || !existsSync(selfLearningFile) || Boolean(opts.forceMetaLoop)) {
+    try {
+      updateSelfLearningState(selfLearningFile, {
+        nowMs,
+        watchdog: learner.summary(),
+        breaker: bridgeRes.body?.router_proxy?.breaker ?? null,
+      });
+    } catch {
+      // Fail-safe: never crash watchdog pass on meta-loop write errors
+    }
+  }
 
   const busUnread = await countBusUnread();
   const localDiagnostics = {
@@ -963,6 +1401,8 @@ export async function runWatchdogPass(opts = {}) {
     bridge_router_proxy: bridgeRes.body?.router_proxy ?? null,
     bus_unread: toCount(busUnread),
     locks_recovered: locksRecovered,
+    learner: learner.summary(),
+    maintain_decision: maintainDecision,
   };
   writeFileSync(localDiagFile, JSON.stringify(localDiagnostics, null, 2) + "\n", "utf8");
 
@@ -1002,7 +1442,7 @@ export async function runWatchdogPass(opts = {}) {
     });
   }
 
-  return { snapshot, localDiagnostics, transitions, pushed, state };
+  return { snapshot, localDiagnostics, transitions, pushed, state, maintainDecision };
 }
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -1092,19 +1532,22 @@ if (isMain) {
               .finally(() => { ingestInFlight = false; });
           }
 
-          // Launch non-overlapping async daily SQLite maintain (or WAL >= 32 MB)
+          // Launch non-overlapping async daily SQLite maintain (or WAL >= adaptive threshold / emergency ceiling)
           const dbPath = res.state.last_cortex_status?.index_path ?? res.state.last_maintain?.db_path ?? null;
           let walBytes = res.state.last_maintain?.wal_bytes_after ?? res.state.last_maintain?.wal_bytes ?? 0;
           if (dbPath && existsSync(`${dbPath}-wal`)) {
             try { walBytes = statSync(`${dbPath}-wal`).size; } catch { /* ignore */ }
           }
+          const daemonLearner = new IdleWalLearner(res.state.learner);
+          const effectiveWalThreshold = daemonLearner.effectiveWalThresholdBytes(WAL_THRESHOLD_BYTES);
+          const emergencyWal = walBytes >= EMERGENCY_WAL_BYTES || daemonLearner.computeWalGrowthKbPerMin() >= EMERGENCY_WAL_GROWTH_KB_PER_MIN;
           const sinceMaintainMs = lastMaintainTs ? tickNow - lastMaintainTs : Infinity;
           const sinceMaintainAttemptMs = lastMaintainAttemptTs ? tickNow - lastMaintainAttemptTs : Infinity;
-          const maintainDue = sinceMaintainAttemptMs >= INGEST_INTERVAL_MS && (!lastMaintainTs || sinceMaintainMs >= MAINTENANCE_INTERVAL_MS || (walBytes >= WAL_THRESHOLD_BYTES && sinceMaintainMs >= INGEST_INTERVAL_MS));
-          if (maintainDue && !maintainInFlight) {
+          const maintainDue = sinceMaintainAttemptMs >= INGEST_INTERVAL_MS && (!lastMaintainTs || sinceMaintainMs >= MAINTENANCE_INTERVAL_MS || ((emergencyWal || walBytes >= effectiveWalThreshold) && sinceMaintainMs >= INGEST_INTERVAL_MS));
+          if (maintainDue && !maintainInFlight && !res.maintainDecision?.defer) {
             maintainInFlight = true;
             lastMaintainAttemptTs = tickNow;
-            const mArgs = walBytes >= WAL_THRESHOLD_BYTES ? ["maintain", "--force"] : ["maintain"];
+            const mArgs = walBytes >= effectiveWalThreshold || emergencyWal ? ["maintain", "--force"] : ["maintain"];
             runCortexJsonAsync(mArgs, 90_000)
               .then((m) => {
                 if (m) {

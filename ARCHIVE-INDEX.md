@@ -6,10 +6,10 @@ Tracks all active Astral repositories under `${ASTRAL_ROOT}` (zero root `.git`),
 | Repo Dir | GitHub Repo | Verified `main` SHA | Role |
 | :--- | :--- | :--- | :--- |
 | `mcps/` | `invicta-ctrl/Astral-MCPs` | `main` (this repo) | Indexed catalog, registry manifest & launch/health control layer |
-| `router/` | `invicta-ctrl/Astral-Router` | `b58b1aa` | Skill router, authed remote unlock, Inter-Agent Bus, `verify_math`, incremental learn cache, MCPFS & MCP proxy |
-| `cortex/` | `invicta-ctrl/Astral-Cortex` | `09af3b1` | Local-first cryptographic memory engine (`v1.2.0` + `v1.2.1`), tuned SQLite/LRU cache, `<1 KB` artifact pointers, MCPFS & `maintain` CLI |
+| `router/` | `invicta-ctrl/Astral-Router` | `4c6ee8b` | Skill router, priority-prepended bus hook, backend delta, UCB1/epsilon job bandit, `idleTtlMs` proxy reaping, `verify_math` & MCPFS |
+| `cortex/` | `invicta-ctrl/Astral-Cortex` | `c5abc35` | Local-first cryptographic memory engine (`v1.2.0` + `v1.2.1`), streaming zip/rar unpacker, switchable `OneAtATime` jobs, CPU-only subprocess ONNX `int8` embeddings, Option A tagger, 2-hop recursive learning, `reorg-guard` & `eval-golden` |
 | `contracts/` | `invicta-ctrl/Astral-Contracts` | `0973374` | Frozen `v1.2.0` + additive `v1.2.1` shared contract & JSON schemas |
-| `bridge/` | `invicta-ctrl/Astral-Bridge` (private) | `7e60fb9` | Standalone PC workspace, persistent `routerProxy` pool, `cortex_call`, `memory_checkpoint`, auto-artifact hooks & REA bridge |
+| `bridge/` | `invicta-ctrl/Astral-Bridge` (private) | `4c1f092` | Standalone PC workspace, AB-002 `gitOps` (Astral Suite retired), persistent `routerProxy` & REA proxies with ring-buffer adaptive circuit breakers, `cortex_call` & `memory_checkpoint` |
 | `memoria/` | `invicta-ctrl/Memoria` | tracked separately | PWA, Cloudflare Worker & Desktop 3D Neural Spine |
 
 ## Local-Only Runtime Storage (Strictly Outside Git)

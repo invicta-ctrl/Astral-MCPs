@@ -61,9 +61,21 @@ Write-Host "=== 2. Scheduled Tasks, Audit, Telemetry & ai-sessions Checks ==="
 $watchTask = Get-ScheduledTask -TaskName 'Astral Cortex Ingest Watch' -ErrorAction SilentlyContinue
 if ($watchTask) {
   $info = Get-ScheduledTaskInfo -TaskName 'Astral Cortex Ingest Watch'
-  Write-Host "[OK] Task 'Astral Cortex Ingest Watch': State=$($watchTask.State), LastResult=$($info.LastTaskResult)"
+  if ([string]$watchTask.State -eq 'Disabled') {
+    Write-Host "[OK] Legacy task 'Astral Cortex Ingest Watch': Disabled (consolidated into resident watchdog)"
+  } else {
+    Write-Host "[WARN] Legacy task 'Astral Cortex Ingest Watch': State=$($watchTask.State), LastResult=$($info.LastTaskResult) (expected Disabled)"
+  }
 } else {
-  Write-Host "[WARN] Task 'Astral Cortex Ingest Watch' not registered yet"
+  Write-Host "[OK] Legacy task 'Astral Cortex Ingest Watch' removed (consolidated into resident watchdog)"
+}
+
+$guardTask = Get-ScheduledTask -TaskName 'Astral Watchdog Heartbeat Guard' -ErrorAction SilentlyContinue
+if ($guardTask) {
+  $gInfo = Get-ScheduledTaskInfo -TaskName 'Astral Watchdog Heartbeat Guard'
+  Write-Host "[OK] Task 'Astral Watchdog Heartbeat Guard': State=$($guardTask.State), LastResult=$($gInfo.LastTaskResult)"
+} else {
+  Write-Host "[WARN] Task 'Astral Watchdog Heartbeat Guard' is not registered"
 }
 
 $wdTask = Get-ScheduledTask -TaskName 'Astral Telemetry Watchdog' -ErrorAction SilentlyContinue
@@ -72,6 +84,29 @@ if ($wdTask) {
   Write-Host "[OK] Task 'Astral Telemetry Watchdog': State=$($wdTask.State), LastResult=$($wdInfo.LastTaskResult)"
 } else {
   $failures += "Task 'Astral Telemetry Watchdog' is not registered"
+}
+
+$heartbeatFile = Join-Path $astralRoot 'ai-sessions\state\watchdog.heartbeat'
+if (Test-Path -LiteralPath $heartbeatFile) {
+  try {
+    $hb = Get-Content -LiteralPath $heartbeatFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $hbAgeSec = [math]::Round(($nowMs - [int64]$hb.ts) / 1000.0, 1)
+    if ($hbAgeSec -gt 300) {
+      $failures += "watchdog.heartbeat is stale (${hbAgeSec}s old, limit 300s)"
+    } else {
+      $hbProc = Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$hb.pid)" -ErrorAction SilentlyContinue
+      if (-not $hbProc -or $hbProc.Name -ne 'node.exe' -or ($hbProc.CommandLine -notlike '*astral-watchdog.mjs*')) {
+        $failures += "watchdog.heartbeat PID $($hb.pid) is not a running astral-watchdog.mjs node process"
+      } else {
+        Write-Host "[OK] watchdog.heartbeat fresh (pid=$($hb.pid), age=${hbAgeSec}s, rss=$($hb.rss_mb)MB)"
+      }
+    }
+  } catch {
+    $failures += "watchdog.heartbeat unreadable: $($_.Exception.Message)"
+  }
+} else {
+  $failures += "ai-sessions/state/watchdog.heartbeat is missing"
 }
 
 $cortexCliPath = Join-Path $astralRoot 'cortex\dist\src\cli.js'

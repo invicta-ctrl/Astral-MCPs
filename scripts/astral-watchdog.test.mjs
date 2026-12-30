@@ -1,9 +1,22 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { acquireWatchdogLock, recoverStaleLock, releaseWatchdogLock, runWatchdogPass, sanitizeMessage } from "./astral-watchdog.mjs";
+import {
+  HEARTBEAT_MAX_AGE_MS,
+  INGEST_INTERVAL_MS,
+  MAINTENANCE_INTERVAL_MS,
+  acquireWatchdogLock,
+  defaultRunIngestCycle,
+  isHeartbeatFresh,
+  readHeartbeat,
+  recoverStaleLock,
+  releaseWatchdogLock,
+  runWatchdogPass,
+  sanitizeMessage,
+  writeHeartbeat,
+} from "./astral-watchdog.mjs";
 
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})$/;
 const SOURCE_RE = /^[a-z0-9-]{1,32}$/;
@@ -344,5 +357,197 @@ describe("Astral Telemetry Watchdog", () => {
     assert.ok(!clean.includes("@"));
     assert.ok(!clean.includes("supersecret"));
     assert.ok(!clean.includes("example"));
+  });
+
+  it("writes, reads, and validates watchdog heartbeat freshness", () => {
+    const dir = mkdtempSync(join(tmpdir(), "astral-watchdog-hb-"));
+    try {
+      const hbPath = join(dir, "watchdog.heartbeat");
+      assert.equal(readHeartbeat(hbPath), null);
+      assert.equal(isHeartbeatFresh(null), false);
+
+      const nowMs = Date.parse("2026-12-30T10:00:00Z");
+      const written = writeHeartbeat(hbPath, {
+        pid: 4242,
+        ts: nowMs,
+        rss_mb: 31.2,
+        interval_sec: 60,
+        last_ingest_ts: nowMs - 60_000,
+        last_maintain_ts: nowMs - 3_600_000,
+      });
+      assert.equal(written.pid, 4242);
+      assert.equal(written.iso, "2026-12-30T10:00:00.000Z");
+
+      const readBack = readHeartbeat(hbPath);
+      assert.deepEqual(Object.keys(readBack).sort(), [
+        "interval_sec",
+        "iso",
+        "last_ingest_ts",
+        "last_maintain_ts",
+        "pid",
+        "rss_mb",
+        "ts",
+      ]);
+      assert.equal(isHeartbeatFresh(readBack, HEARTBEAT_MAX_AGE_MS, nowMs + 120_000), true);
+      assert.equal(isHeartbeatFresh(readBack, HEARTBEAT_MAX_AGE_MS, nowMs + HEARTBEAT_MAX_AGE_MS + 1000), false);
+
+      writeFileSync(hbPath, "{broken json", "utf8");
+      assert.equal(readHeartbeat(hbPath), null);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("owns 15-min ingest + daily maintain schedulers without 60s incident storms", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "astral-watchdog-sched-"));
+    try {
+      let ingestCalls = 0;
+      let maintainCalls = 0;
+      let shouldFailIngest = false;
+      const restarts = [];
+      const hbPath = join(dir, "watchdog.heartbeat");
+      const base = (nowMs, extra = {}) => ({
+        nowMs,
+        stateDir: dir,
+        node: "test-node",
+        ownedIngest: true,
+        heartbeatPath: hbPath,
+        intervalSec: 60,
+        envCfg: {},
+        bridgeEnv: {},
+        routerEnv: {},
+        sleep: async () => {},
+        httpProbe: async (url) => url.includes("8788")
+          ? { up: true, latency_ms: 5, body: { name: "astral-bridge" } }
+          : { up: true, latency_ms: 4, body: { name: "astral-router" } },
+        runCortex: (cmd) => {
+          if (cmd[0] === "status") return { counts: { total: 10 }, reading_off: false, writing_off: false };
+          if (cmd[0] === "maintain") {
+            maintainCalls++;
+            return { db_bytes: 1000, wal_bytes: 100, quick_check: { ok: true }, artifact_count: 1 };
+          }
+          return { accuracy_ok: true, chains_valid: true, engrams_total: 10, engrams_kept: 1, engrams_saved: 9, files_tracked: 2, subagents_tracked: 1, parse_errors_24h: 0, by_source: {}, issues: [] };
+        },
+        runIngestCycle: async ({ nowMs: ts }) => {
+          ingestCalls++;
+          if (shouldFailIngest) {
+            return { ok: false, exit_code: 1, duration_ms: 50, last_run_ms: ts, last_run_at: new Date(ts).toISOString(), steps: { ingest_watch: 1 }, error: "boom" };
+          }
+          return { ok: true, exit_code: 0, duration_ms: 120, last_run_ms: ts, last_run_at: new Date(ts).toISOString(), steps: { ingest_watch: 0, digest: 0 } };
+        },
+        restartTask: (name) => restarts.push(name),
+        sendToast: () => {},
+        postJson: async () => true,
+        ...extra,
+      });
+
+      const t0 = Date.parse("2026-12-30T10:00:00Z");
+
+      // First pass runs ingest + maintain + writes heartbeat
+      const r1 = await runWatchdogPass(base(t0));
+      assertValidSnapshot(r1.snapshot);
+      assert.equal(ingestCalls, 1);
+      assert.equal(maintainCalls, 1);
+      assert.equal(r1.snapshot.services.ingest.status, "up");
+      assert.equal(r1.snapshot.services.ingest.last_exit_code, 0);
+      assert.equal(restarts.length, 0);
+      const hb1 = readHeartbeat(hbPath);
+      assert.equal(hb1.last_ingest_ts, t0);
+      assert.equal(hb1.last_maintain_ts, t0);
+
+      // 5 minutes later: neither ingest nor maintain re-runs
+      const r2 = await runWatchdogPass(base(t0 + 5 * 60_000));
+      assertValidSnapshot(r2.snapshot);
+      assert.equal(ingestCalls, 1);
+      assert.equal(maintainCalls, 1);
+
+      // 15 minutes later with failing ingest: 1 incident recorded, NOT restarted via legacy task
+      shouldFailIngest = true;
+      const r3 = await runWatchdogPass(base(t0 + INGEST_INTERVAL_MS));
+      assertValidSnapshot(r3.snapshot);
+      assert.equal(ingestCalls, 2);
+      assert.equal(maintainCalls, 1);
+      assert.equal(r3.snapshot.services.ingest.status, "degraded");
+      assert.equal(r3.snapshot.incidents.filter((i) => i.service === "ingest" && i.state === "open").length, 1);
+      assert.equal(restarts.length, 0);
+
+      // Forced second failure right after must NOT duplicate open incidents
+      const r4 = await runWatchdogPass(base(t0 + INGEST_INTERVAL_MS + 60_000, { forceIngest: true }));
+      assertValidSnapshot(r4.snapshot);
+      assert.equal(r4.snapshot.incidents.filter((i) => i.service === "ingest" && i.state === "open").length, 1);
+
+      // Recovery resolves open ingest incidents + daily maintain runs at +24h
+      shouldFailIngest = false;
+      const r5 = await runWatchdogPass(base(t0 + MAINTENANCE_INTERVAL_MS));
+      assertValidSnapshot(r5.snapshot);
+      assert.equal(maintainCalls, 2);
+      assert.equal(r5.snapshot.services.ingest.status, "up");
+      assert.equal(r5.snapshot.incidents.filter((i) => i.service === "ingest" && i.state === "open").length, 0);
+      assert.equal(restarts.length, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("treats ingest-watch lock_busy as benign and backs off failed maintain attempts", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "astral-watchdog-backoff-"));
+    try {
+      const cliDir = join(dir, "cortex", "dist", "src");
+      mkdirSync(cliDir, { recursive: true });
+      writeFileSync(join(cliDir, "cli.js"), "", "utf8");
+
+      const calls = [];
+      const res = await defaultRunIngestCycle({
+        astralRoot: dir,
+        runner: async (_cmd, args) => {
+          calls.push(args[1]);
+          return { ok: false, exit_code: 2, stdout: JSON.stringify({ lock_busy: true }), stderr: "" };
+        },
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.exit_code, 0);
+      assert.equal(res.steps.ingest_watch, "lock_busy");
+      assert.deepEqual(calls, ["ingest-watch"]);
+
+      let maintainCalls = 0;
+      const base = (nowMs) => ({
+        nowMs,
+        stateDir: dir,
+        node: "test-node",
+        ownedIngest: true,
+        envCfg: {},
+        bridgeEnv: {},
+        routerEnv: {},
+        sleep: async () => {},
+        httpProbe: async (url) => url.includes("8788")
+          ? { up: true, latency_ms: 5, body: { name: "astral-bridge" } }
+          : { up: true, latency_ms: 4, body: { name: "astral-router" } },
+        runCortex: (cmd) => {
+          if (cmd[0] === "status") return { counts: { total: 1 }, reading_off: false, writing_off: false };
+          if (cmd[0] === "maintain") {
+            maintainCalls++;
+            return null;
+          }
+          return { accuracy_ok: true, chains_valid: true, engrams_total: 1, engrams_kept: 0, engrams_saved: 1, files_tracked: 1, subagents_tracked: 0, parse_errors_24h: 0, by_source: {}, issues: [] };
+        },
+        restartTask: () => {},
+        sendToast: () => {},
+        postJson: async () => true,
+      });
+
+      const t0 = Date.parse("2026-12-30T11:00:00Z");
+      await runWatchdogPass(base(t0));
+      assert.equal(maintainCalls, 1);
+
+      // 1 min later: must NOT retry persistently failing maintain
+      await runWatchdogPass(base(t0 + 60_000));
+      assert.equal(maintainCalls, 1);
+
+      // 15 min later: retries after backoff window
+      await runWatchdogPass(base(t0 + INGEST_INTERVAL_MS));
+      assert.equal(maintainCalls, 2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

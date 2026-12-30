@@ -20,13 +20,16 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_RESTARTS_PER_HOUR = 5;
 const RESTART_COOLDOWN_MS = 180 * 1000; // Allow slow warmups (e.g. REA bundle hashing + cloudflared) to finish
 const AUDIT_INTERVAL_MS = 15 * 60 * 1000;
-const MAINTENANCE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+export const INGEST_INTERVAL_MS = 15 * 60 * 1000;
+export const MAINTENANCE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+export const HEARTBEAT_MAX_AGE_MS = 5 * 60 * 1000;
 const WAL_THRESHOLD_BYTES = 32 * 1024 * 1024; // 32 MB
 const MAX_LATENCY_SAMPLES = 60;
 const INGEST_STALE_MS = 45 * 60 * 1000;
 const LOCK_STALE_MS = 5 * 60 * 1000;
 const VALID_INCIDENT_SERVICES = new Set(["bridge", "router", "cortex", "ingest", "pc"]);
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+const MAX_CHILD_OUTPUT_BYTES = 256 * 1024;
 
 function parseEnvFile(filePath) {
   const out = {};
@@ -83,6 +86,177 @@ export function acquireWatchdogLock(lockPath) {
 
 export function releaseWatchdogLock(lockPath) {
   try { rmSync(lockPath, { force: true }); } catch { /* ignore */ }
+}
+
+/** Atomically writes watchdog heartbeat JSON so the external guard can detect hangs without touching state. */
+export function writeHeartbeat(heartbeatPath, info = {}) {
+  const ts = typeof info.ts === "number" && Number.isFinite(info.ts) ? Math.floor(info.ts) : Date.now();
+  const rssMb = typeof info.rss_mb === "number" && Number.isFinite(info.rss_mb)
+    ? Math.round(info.rss_mb * 10) / 10
+    : Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10;
+  const payload = {
+    pid: Number.isInteger(info.pid) && info.pid > 0 ? info.pid : process.pid,
+    ts,
+    iso: new Date(ts).toISOString(),
+    rss_mb: rssMb,
+    interval_sec: Number.isInteger(info.interval_sec) && info.interval_sec > 0 ? info.interval_sec : 60,
+    last_ingest_ts: typeof info.last_ingest_ts === "number" && Number.isFinite(info.last_ingest_ts) ? Math.floor(info.last_ingest_ts) : null,
+    last_maintain_ts: typeof info.last_maintain_ts === "number" && Number.isFinite(info.last_maintain_ts) ? Math.floor(info.last_maintain_ts) : null,
+  };
+  mkdirSync(dirname(heartbeatPath), { recursive: true });
+  const tmp = `${heartbeatPath}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(payload) + "\n", "utf8");
+  renameSync(tmp, heartbeatPath);
+  return payload;
+}
+
+export function readHeartbeat(heartbeatPath) {
+  if (!existsSync(heartbeatPath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(heartbeatPath, "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isHeartbeatFresh(hb, maxAgeMs = HEARTBEAT_MAX_AGE_MS, nowMs = Date.now()) {
+  if (!hb || typeof hb !== "object") return false;
+  if (!Number.isInteger(hb.pid) || hb.pid <= 0) return false;
+  if (typeof hb.ts !== "number" || !Number.isFinite(hb.ts)) return false;
+  const ageMs = nowMs - hb.ts;
+  return ageMs >= -60_000 && ageMs <= maxAgeMs;
+}
+
+/** Runs a child process asynchronously with bounded output and timeout (zero PowerShell cold-spawns). */
+function runProcessBounded(cmd, args, { timeoutMs = 60_000, cwd = undefined, maxBytes = MAX_CHILD_OUTPUT_BYTES } = {}) {
+  return new Promise((resolvePromise) => {
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let timedOut = false;
+    let killTimer = null;
+    const finish = (code, err = null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      resolvePromise({ ok: code === 0 && !timedOut && !err, exit_code: code ?? (timedOut ? 124 : 1), timed_out: timedOut, stdout, stderr, error: err ? String(err.message ?? err) : null });
+    };
+    let child;
+    try {
+      child = spawn(cmd, args, { cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (err) {
+      finish(1, err);
+      return;
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill(); } catch { /* ignore */ }
+      killTimer = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch { /* ignore */ }
+        finish(124, new Error(`timeout after ${timeoutMs}ms`));
+      }, 2000);
+      killTimer.unref?.();
+    }, timeoutMs);
+    timer.unref?.();
+    child.stdout?.on("data", (chunk) => {
+      if (stdout.length < maxBytes) stdout += chunk.toString("utf8").slice(0, maxBytes - stdout.length);
+    });
+    child.stderr?.on("data", (chunk) => {
+      if (stderr.length < maxBytes) stderr += chunk.toString("utf8").slice(0, maxBytes - stderr.length);
+    });
+    child.on("error", (err) => finish(1, err));
+    child.on("close", (code) => finish(code));
+  });
+}
+
+async function runCortexJsonAsync(cmdArgs, timeoutMs = 60_000) {
+  const cli = join(ASTRAL_ROOT, "cortex", "dist", "src", "cli.js");
+  if (!existsSync(cli)) return null;
+  const res = await runProcessBounded(process.execPath, [cli, ...cmdArgs], { timeoutMs });
+  if (!res.stdout) return null;
+  try {
+    return JSON.parse(res.stdout);
+  } catch {
+    return null;
+  }
+}
+
+/** Runs the consolidated 15-min ingest-watch + digest + fail-safe cloud sync cycle directly from Node. */
+export async function defaultRunIngestCycle({ astralRoot = ASTRAL_ROOT, runner = runProcessBounded } = {}) {
+  const startedMs = Date.now();
+  const cortexCli = join(astralRoot, "cortex", "dist", "src", "cli.js");
+  const routerSync = join(astralRoot, "router", "scripts", "sync-cloud.ts");
+  const bunBin = process.env.BUN_BIN || (process.platform === "win32" ? "bun.exe" : "bun");
+  const steps = {};
+
+  if (!existsSync(cortexCli)) {
+    return { ok: false, exit_code: 1, duration_ms: Date.now() - startedMs, last_run_ms: Date.now(), last_run_at: new Date().toISOString(), steps, error: "Cortex CLI missing" };
+  }
+
+  const ingestRes = await runner(process.execPath, [cortexCli, "ingest-watch", "--source", "all", "--once"], { timeoutMs: 180_000 });
+  let ingestParsed = null;
+  if (ingestRes.stdout) {
+    try { ingestParsed = JSON.parse(ingestRes.stdout); } catch { /* ignore non-JSON stdout */ }
+  }
+  if (ingestParsed?.lock_busy === true) {
+    steps.ingest_watch = "lock_busy";
+    return {
+      ok: true,
+      exit_code: 0,
+      duration_ms: Date.now() - startedMs,
+      last_run_ms: Date.now(),
+      last_run_at: new Date().toISOString(),
+      steps,
+      error: null,
+    };
+  }
+  steps.ingest_watch = ingestRes.exit_code;
+  if (!ingestRes.ok) {
+    return {
+      ok: false,
+      exit_code: ingestRes.exit_code,
+      duration_ms: Date.now() - startedMs,
+      last_run_ms: Date.now(),
+      last_run_at: new Date().toISOString(),
+      steps,
+      error: sanitizeMessage(ingestRes.error || ingestRes.stderr || `ingest-watch exit ${ingestRes.exit_code}`, 160),
+    };
+  }
+
+  const digestRes = await runner(process.execPath, [cortexCli, "digest"], { timeoutMs: 60_000 });
+  steps.digest = digestRes.exit_code;
+  if (!digestRes.ok) {
+    return {
+      ok: false,
+      exit_code: digestRes.exit_code,
+      duration_ms: Date.now() - startedMs,
+      last_run_ms: Date.now(),
+      last_run_at: new Date().toISOString(),
+      steps,
+      error: sanitizeMessage(digestRes.error || digestRes.stderr || `digest exit ${digestRes.exit_code}`, 160),
+    };
+  }
+
+  // Fail-safe cloud syncs: network hiccups never turn healthy local ingest red
+  const cortexSyncRes = await runner(process.execPath, [cortexCli, "sync-cloud"], { timeoutMs: 60_000 });
+  steps.cortex_sync = cortexSyncRes.exit_code;
+
+  if (existsSync(routerSync)) {
+    const routerSyncRes = await runner(bunBin, [routerSync], { timeoutMs: 60_000 });
+    steps.router_sync = routerSyncRes.exit_code;
+  }
+
+  return {
+    ok: true,
+    exit_code: 0,
+    duration_ms: Date.now() - startedMs,
+    last_run_ms: Date.now(),
+    last_run_at: new Date().toISOString(),
+    steps,
+    error: null,
+  };
 }
 
 /** Recovers a lock file left behind by a dead PID (JSON `{pid}` or plain PID) or older than LOCK_STALE_MS. */
@@ -528,17 +702,62 @@ export async function runWatchdogPass(opts = {}) {
   const bridgeInfo = bridgeRes.endpoint;
   const routerInfo = routerRes.endpoint;
 
-  // Cortex status, Scheduled Task inspection & audit run on 15-min cadence (or first run / unhealthy)
+  const ownedIngest = opts.ownedIngest ?? !opts.inspectTask;
+  const useAsyncCortex = !opts.runCortex && opts.asyncSubprocesses === true;
+  let ingestResultApplied = false;
+
+  // Apply async ingest completion handed off by daemon loop (or execute inline when caller supplies runIngestCycle)
+  if (ownedIngest) {
+    let incomingIngest = opts.ingestResult ?? null;
+    const prevIngestMs = state.last_ingest_cycle?.last_run_ms ?? 0;
+    const ingestDue = !prevIngestMs || nowMs - prevIngestMs >= INGEST_INTERVAL_MS || Boolean(opts.forceIngest);
+    if (!incomingIngest && ingestDue && typeof opts.runIngestCycle === "function") {
+      incomingIngest = await opts.runIngestCycle({ stateDir, nowMs });
+    }
+    if (incomingIngest) {
+      ingestResultApplied = true;
+      const runMs = typeof incomingIngest.last_run_ms === "number" ? incomingIngest.last_run_ms : nowMs;
+      const runAt = toIsoOrNull(incomingIngest.last_run_at) ?? new Date(runMs).toISOString();
+      state.last_ingest_cycle = {
+        ok: Boolean(incomingIngest.ok),
+        exit_code: Number.isInteger(incomingIngest.exit_code) ? incomingIngest.exit_code : (incomingIngest.ok ? 0 : 1),
+        last_run_ms: runMs,
+        last_run_at: runAt,
+        duration_ms: toCount(incomingIngest.duration_ms),
+        steps: incomingIngest.steps ?? {},
+        error: incomingIngest.error ? sanitizeMessage(incomingIngest.error, 160) : null,
+      };
+      if (incomingIngest.ok) {
+        if (state.ingest_cycle_ok === false) {
+          transitions.push({ service: "ingest", from: "degraded", to: "ok", message: "Watchdog ingest cycle recovered" });
+        }
+        resolveServiceIncidents("ingest");
+        state.ingest_cycle_ok = true;
+      } else {
+        if (state.ingest_cycle_ok !== false) {
+          const msg = `Watchdog ingest cycle failed: ${state.last_ingest_cycle.error || `exit ${state.last_ingest_cycle.exit_code}`}`;
+          transitions.push({ service: "ingest", from: "ok", to: "degraded", message: msg });
+          recordIncident("ingest", "warning", msg, "open");
+        }
+        state.ingest_cycle_ok = false;
+      }
+    }
+  }
+
+  // Cortex status, audit & lock recovery run on 15-min cadence (or first run / fresh ingest completion)
   // so 60-second ticks perform ONLY lightweight in-process HTTP fetch() probes (0 child processes).
   const needPeriodicCheck =
     !state.last_audit
     || !state.last_cortex_status
-    || Boolean(state.last_ingest_bad)
+    || (!ownedIngest && Boolean(state.last_ingest_bad))
+    || ingestResultApplied
     || nowMs - (state.last_audit_ms ?? 0) >= AUDIT_INTERVAL_MS
     || Boolean(opts.forceSubprocessCheck)
     || Boolean(opts.inspectTask);
 
-  const cortexStatus = needPeriodicCheck ? runCortex(["status"]) : state.last_cortex_status;
+  const cortexStatus = needPeriodicCheck
+    ? (useAsyncCortex ? await runCortexJsonAsync(["status"], 30_000) : runCortex(["status"]))
+    : state.last_cortex_status;
   if (needPeriodicCheck && cortexStatus) {
     state.last_cortex_status = cortexStatus;
   }
@@ -561,15 +780,29 @@ export async function runWatchdogPass(opts = {}) {
   if (dbPath && existsSync(`${dbPath}-wal`)) {
     try { currentWalBytes = statSync(`${dbPath}-wal`).size; } catch { /* ignore */ }
   }
+  const sinceMaintainMs = state.last_maintain_ms ? nowMs - state.last_maintain_ms : Infinity;
+  const sinceMaintainAttemptMs = state.last_maintain_attempt_ms ? nowMs - state.last_maintain_attempt_ms : Infinity;
   const needMaintain =
     Boolean(opts.forceMaintenance)
-    || !state.last_maintain_ms
-    || (nowMs - (state.last_maintain_ms ?? 0) >= MAINTENANCE_INTERVAL_MS)
-    || currentWalBytes >= WAL_THRESHOLD_BYTES;
+    || (sinceMaintainAttemptMs >= INGEST_INTERVAL_MS && (
+      !state.last_maintain_ms
+      || sinceMaintainMs >= MAINTENANCE_INTERVAL_MS
+      || (currentWalBytes >= WAL_THRESHOLD_BYTES && sinceMaintainMs >= INGEST_INTERVAL_MS)
+    ));
   let maintain = state.last_maintain ?? null;
-  if (needMaintain) {
+  if (opts.maintainResult) {
+    maintain = opts.maintainResult;
+    state.last_maintain = opts.maintainResult;
+    state.last_maintain_ms = typeof opts.maintainResultMs === "number" ? opts.maintainResultMs : nowMs;
+    state.last_maintain_attempt_ms = state.last_maintain_ms;
+    if (opts.maintainResult.quick_check && opts.maintainResult.quick_check.ok === false) {
+      transitions.push({ service: "cortex", from: "up", to: "down", message: "Cortex SQLite quick_check failed" });
+      recordIncident("cortex", "critical", "Cortex SQLite quick_check failed", "open");
+    }
+  } else if (needMaintain && !opts.deferMaintenance) {
+    state.last_maintain_attempt_ms = nowMs;
     const mArgs = currentWalBytes >= WAL_THRESHOLD_BYTES || opts.forceMaintenance ? ["maintain", "--force"] : ["maintain"];
-    const freshMaintain = runCortex(mArgs);
+    const freshMaintain = useAsyncCortex ? await runCortexJsonAsync(mArgs, 60_000) : runCortex(mArgs);
     if (freshMaintain) {
       maintain = freshMaintain;
       state.last_maintain = freshMaintain;
@@ -581,30 +814,46 @@ export async function runWatchdogPass(opts = {}) {
     }
   }
 
-  const ingestTask = needPeriodicCheck ? inspectTask("Astral Cortex Ingest Watch") : (state.last_ingest_task ?? {});
-  if (needPeriodicCheck) {
+  let ingestTask = {};
+  let ingestTaskBad = false;
+  if (ownedIngest) {
+    const cycle = state.last_ingest_cycle ?? null;
+    const cycleRunMs = cycle?.last_run_ms ?? 0;
+    const cycleStale = cycleRunMs > 0 && nowMs - cycleRunMs > INGEST_STALE_MS;
+    ingestTaskBad = Boolean(cycle && (!cycle.ok || cycleStale));
+    ingestTask = cycle
+      ? { state: opts.ingestInFlight ? "Running" : "Ready", last_result: cycle.exit_code, last_run: cycle.last_run_at }
+      : {};
     state.last_ingest_task = ingestTask;
-  }
-  const lastRunMs = ingestTask?.last_run ? Date.parse(ingestTask.last_run) : 0;
-  // Windows Task Scheduler codes: 0 = success, 267009 (0x41301) = currently running, 267011 (0x41303) = not yet run
-  const isBenignTaskCode = ingestTask?.last_result === 0 || ingestTask?.last_result === 267009 || ingestTask?.last_result === 267011;
-  const isIngestRunning = String(ingestTask?.state || "").toLowerCase() === "running" || ingestTask?.last_result === 267009;
-  const ingestTaskBad =
-    !isIngestRunning && (
-      (typeof ingestTask?.last_result === "number" && !isBenignTaskCode)
-      || (lastRunMs > 0 && nowMs - lastRunMs > INGEST_STALE_MS)
-    );
-  state.last_ingest_bad = ingestTaskBad;
+    state.last_ingest_bad = ingestTaskBad;
+  } else {
+    ingestTask = needPeriodicCheck ? inspectTask("Astral Cortex Ingest Watch") : (state.last_ingest_task ?? {});
+    if (needPeriodicCheck) {
+      state.last_ingest_task = ingestTask;
+    }
+    const lastRunMs = ingestTask?.last_run ? Date.parse(ingestTask.last_run) : 0;
+    // Windows Task Scheduler codes: 0 = success, 267009 (0x41301) = currently running, 267011 (0x41303) = not yet run
+    const isBenignTaskCode = ingestTask?.last_result === 0 || ingestTask?.last_result === 267009 || ingestTask?.last_result === 267011;
+    const isIngestRunning = String(ingestTask?.state || "").toLowerCase() === "running" || ingestTask?.last_result === 267009;
+    ingestTaskBad =
+      !isIngestRunning && (
+        (typeof ingestTask?.last_result === "number" && !isBenignTaskCode)
+        || (lastRunMs > 0 && nowMs - lastRunMs > INGEST_STALE_MS)
+      );
+    state.last_ingest_bad = ingestTaskBad;
 
-  if (needPeriodicCheck && ingestTaskBad) {
-    recordIncident("ingest", "warning", "Astral Cortex Ingest Watch stale or non-zero; triggering catch-up", "open");
-    restartTask("Astral Cortex Ingest Watch");
+    if (needPeriodicCheck && ingestTaskBad) {
+      recordIncident("ingest", "warning", "Astral Cortex Ingest Watch stale or non-zero; triggering catch-up", "open");
+      restartTask("Astral Cortex Ingest Watch");
+    }
   }
 
-  const needAudit = !state.last_audit || nowMs - (state.last_audit_ms ?? 0) >= AUDIT_INTERVAL_MS || ingestTaskBad || !cortexStatus;
+  const needAudit = !state.last_audit || nowMs - (state.last_audit_ms ?? 0) >= AUDIT_INTERVAL_MS || ingestResultApplied || (!ownedIngest && ingestTaskBad) || !cortexStatus;
   let audit = state.last_audit;
   if (needAudit) {
-    const freshAudit = runCortex(["audit", "--state-dir", stateDir]);
+    const freshAudit = useAsyncCortex
+      ? await runCortexJsonAsync(["audit", "--state-dir", stateDir], 30_000)
+      : runCortex(["audit", "--state-dir", stateDir]);
     if (freshAudit) {
       audit = freshAudit;
       state.last_audit = freshAudit;
@@ -744,7 +993,16 @@ export async function runWatchdogPass(opts = {}) {
     });
   }
 
-  return { snapshot, localDiagnostics, transitions, pushed };
+  if (opts.heartbeatPath) {
+    writeHeartbeat(opts.heartbeatPath, {
+      ts: nowMs,
+      interval_sec: opts.intervalSec ?? 60,
+      last_ingest_ts: state.last_ingest_cycle?.last_run_ms ?? null,
+      last_maintain_ts: state.last_maintain_ms ?? null,
+    });
+  }
+
+  return { snapshot, localDiagnostics, transitions, pushed, state };
 }
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -756,6 +1014,8 @@ if (isMain) {
   const intervalIdx = args.indexOf("--interval");
   const intervalSec = Math.max(15, Number(intervalIdx >= 0 && args[intervalIdx + 1] ? args[intervalIdx + 1] : 60) || 60);
   const lockPath = join(stateDir, "watchdog.lock");
+  const heartbeatPath = join(stateDir, "watchdog.heartbeat");
+  const stateFile = join(stateDir, "watchdog-state.json");
   if (!acquireWatchdogLock(lockPath)) {
     process.exit(0);
   }
@@ -764,16 +1024,112 @@ if (isMain) {
   process.on("SIGTERM", () => { cleanup(); process.exit(0); });
   try {
     if (isDaemon) {
-      while (true) {
+      let ingestInFlight = false;
+      let pendingIngestResult = null;
+      let maintainInFlight = false;
+      let pendingMaintainResult = null;
+      let pendingMaintainMs = null;
+
+      const initState = loadWatchdogState(stateFile);
+      let lastIngestTs = initState.last_ingest_cycle?.last_run_ms ?? null;
+      let lastMaintainTs = initState.last_maintain_ms ?? null;
+      let lastMaintainAttemptTs = initState.last_maintain_attempt_ms ?? null;
+      const touchHb = () => {
         try {
-          await runWatchdogPass({ stateDir });
+          writeHeartbeat(heartbeatPath, {
+            ts: Date.now(),
+            interval_sec: intervalSec,
+            last_ingest_ts: lastIngestTs,
+            last_maintain_ts: lastMaintainTs,
+          });
+        } catch { /* never crash on transient fs error */ }
+      };
+      touchHb();
+
+      while (true) {
+        const tickNow = Date.now();
+        touchHb();
+        const ingestToApply = pendingIngestResult;
+        pendingIngestResult = null;
+        const maintainToApply = pendingMaintainResult;
+        const maintainMsToApply = pendingMaintainMs;
+        pendingMaintainResult = null;
+        pendingMaintainMs = null;
+
+        try {
+          const res = await runWatchdogPass({
+            stateDir,
+            ownedIngest: true,
+            asyncSubprocesses: true,
+            deferMaintenance: true,
+            ingestInFlight,
+            ingestResult: ingestToApply,
+            maintainResult: maintainToApply,
+            maintainResultMs: maintainMsToApply,
+            heartbeatPath,
+            intervalSec,
+          });
+          lastIngestTs = res.state.last_ingest_cycle?.last_run_ms ?? lastIngestTs;
+          lastMaintainTs = res.state.last_maintain_ms ?? lastMaintainTs;
+
+          // Launch non-overlapping async 15-min ingest-watch + digest + cloud sync
+          const ingestDue = !lastIngestTs || tickNow - lastIngestTs >= INGEST_INTERVAL_MS;
+          if (ingestDue && !ingestInFlight) {
+            ingestInFlight = true;
+            defaultRunIngestCycle({ astralRoot: ASTRAL_ROOT })
+              .then((r) => { pendingIngestResult = r; })
+              .catch((err) => {
+                pendingIngestResult = {
+                  ok: false,
+                  exit_code: 1,
+                  last_run_ms: Date.now(),
+                  last_run_at: new Date().toISOString(),
+                  duration_ms: 0,
+                  steps: {},
+                  error: sanitizeMessage(err?.message ?? err, 160),
+                };
+              })
+              .finally(() => { ingestInFlight = false; });
+          }
+
+          // Launch non-overlapping async daily SQLite maintain (or WAL >= 32 MB)
+          const dbPath = res.state.last_cortex_status?.index_path ?? res.state.last_maintain?.db_path ?? null;
+          let walBytes = res.state.last_maintain?.wal_bytes_after ?? res.state.last_maintain?.wal_bytes ?? 0;
+          if (dbPath && existsSync(`${dbPath}-wal`)) {
+            try { walBytes = statSync(`${dbPath}-wal`).size; } catch { /* ignore */ }
+          }
+          const sinceMaintainMs = lastMaintainTs ? tickNow - lastMaintainTs : Infinity;
+          const sinceMaintainAttemptMs = lastMaintainAttemptTs ? tickNow - lastMaintainAttemptTs : Infinity;
+          const maintainDue = sinceMaintainAttemptMs >= INGEST_INTERVAL_MS && (!lastMaintainTs || sinceMaintainMs >= MAINTENANCE_INTERVAL_MS || (walBytes >= WAL_THRESHOLD_BYTES && sinceMaintainMs >= INGEST_INTERVAL_MS));
+          if (maintainDue && !maintainInFlight) {
+            maintainInFlight = true;
+            lastMaintainAttemptTs = tickNow;
+            const mArgs = walBytes >= WAL_THRESHOLD_BYTES ? ["maintain", "--force"] : ["maintain"];
+            runCortexJsonAsync(mArgs, 90_000)
+              .then((m) => {
+                if (m) {
+                  pendingMaintainResult = m;
+                  pendingMaintainMs = Date.now();
+                }
+              })
+              .catch(() => { /* ignore transient maintain errors */ })
+              .finally(() => { maintainInFlight = false; });
+          }
         } catch {
           // Never crash the resident watchdog loop on transient errors
         }
+        touchHb();
         await new Promise((r) => setTimeout(r, intervalSec * 1000));
       }
     } else {
-      const res = await runWatchdogPass({ stateDir });
+      const res = await runWatchdogPass({
+        stateDir,
+        ownedIngest: true,
+        asyncSubprocesses: true,
+        runIngestCycle: args.includes("--with-ingest") ? () => defaultRunIngestCycle({ astralRoot: ASTRAL_ROOT }) : undefined,
+        heartbeatPath,
+        intervalSec,
+      });
       console.log(JSON.stringify(res.snapshot, null, 2));
     }
   } finally {

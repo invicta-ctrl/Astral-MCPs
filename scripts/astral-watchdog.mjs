@@ -20,6 +20,9 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_RESTARTS_PER_HOUR = 5;
 const RESTART_COOLDOWN_MS = 180 * 1000; // Allow slow warmups (e.g. REA bundle hashing + cloudflared) to finish
 const AUDIT_INTERVAL_MS = 15 * 60 * 1000;
+const MAINTENANCE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const WAL_THRESHOLD_BYTES = 32 * 1024 * 1024; // 32 MB
+const MAX_LATENCY_SAMPLES = 60;
 const INGEST_STALE_MS = 45 * 60 * 1000;
 const LOCK_STALE_MS = 5 * 60 * 1000;
 const VALID_INCIDENT_SERVICES = new Set(["bridge", "router", "cortex", "ingest", "pc"]);
@@ -82,6 +85,60 @@ export function releaseWatchdogLock(lockPath) {
   try { rmSync(lockPath, { force: true }); } catch { /* ignore */ }
 }
 
+/** Recovers a lock file left behind by a dead PID (JSON `{pid}` or plain PID) or older than LOCK_STALE_MS. */
+export function recoverStaleLock(lockPath, nowMs = Date.now()) {
+  if (!existsSync(lockPath)) return false;
+  try {
+    const raw = readFileSync(lockPath, "utf8").trim();
+    let pid = null;
+    if (/^\d+$/.test(raw)) {
+      pid = Number(raw);
+    } else if (raw.startsWith("{")) {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed?.pid === "number") pid = parsed.pid;
+    }
+    if (pid !== null) {
+      if (isPidAlive(pid)) return false;
+      rmSync(lockPath, { force: true });
+      return true;
+    }
+    const st = statSync(lockPath);
+    if (nowMs - st.mtimeMs >= LOCK_STALE_MS) {
+      rmSync(lockPath, { force: true });
+      return true;
+    }
+  } catch {
+    // ignore transient lock contention
+  }
+  return false;
+}
+
+function percentile(samples, p) {
+  if (!Array.isArray(samples) || samples.length === 0) return null;
+  const sorted = [...samples].filter((n) => typeof n === "number" && Number.isFinite(n)).sort((a, b) => a - b);
+  if (sorted.length === 0) return null;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+  return Math.round(sorted[idx]);
+}
+
+async function defaultCountBusUnread(aiSessionsDir) {
+  const busDb = join(aiSessionsDir, "bus", "bus.sqlite");
+  if (!existsSync(busDb)) return 0;
+  try {
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(busDb, { readOnly: true });
+    try {
+      db.exec("PRAGMA busy_timeout = 250;");
+      const row = db.prepare("SELECT COUNT(*) AS c FROM bus_messages WHERE status = 'open' AND (expires_at IS NULL OR expires_at > ?)").get(new Date().toISOString());
+      return Number(row?.c ?? 0);
+    } finally {
+      db.close();
+    }
+  } catch {
+    return 0;
+  }
+}
+
 async function defaultHttpProbe(url, expectedName) {
   const started = performance.now();
   try {
@@ -90,13 +147,13 @@ async function defaultHttpProbe(url, expectedName) {
     if (!resp.ok) {
       return { up: false, status_code: resp.status, latency_ms: latency, reason: `HTTP ${resp.status}` };
     }
+    const data = await resp.json().catch(() => null);
     if (expectedName) {
-      const data = await resp.json().catch(() => null);
       if (data?.name !== expectedName) {
         return { up: false, status_code: resp.status, latency_ms: latency, reason: "Unexpected service identity" };
       }
     }
-    return { up: true, status_code: resp.status, latency_ms: latency };
+    return { up: true, status_code: resp.status, latency_ms: latency, body: data };
   } catch {
     return { up: false, status_code: 0, latency_ms: Math.round(performance.now() - started), reason: "Unreachable" };
   }
@@ -133,6 +190,9 @@ function defaultRestartTask(taskName) {
     const sub = taskName === "Astral Bridge" ? "bridge" : "router";
     const rootEsc = join(ASTRAL_ROOT, sub).replace(/'/g, "''");
     cleanup = `
+      Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*${rootEsc}*start-remote.ps1*' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue };
       Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -like '*${rootEsc}*cloudflared-*.yml*' } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue };
@@ -312,8 +372,10 @@ export async function runWatchdogPass(opts = {}) {
   const nowMs = opts.nowMs ?? Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const stateDir = opts.stateDir ?? join(DEFAULT_AI_SESSIONS, "state");
+  const aiSessionsDir = opts.aiSessionsDir ?? resolve(stateDir, "..");
   const stateFile = join(stateDir, "watchdog-state.json");
   const latestFile = join(stateDir, "telemetry-latest.json");
+  const localDiagFile = join(stateDir, "telemetry-local.json");
   const jsonlFile = join(stateDir, "telemetry.jsonl");
   const envCfg = opts.envCfg ?? parseEnvFile(join(stateDir, "watchdog.env"));
 
@@ -326,6 +388,7 @@ export async function runWatchdogPass(opts = {}) {
   const restartTask = opts.restartTask ?? defaultRestartTask;
   const sendToast = opts.sendToast ?? defaultSendToast;
   const postJson = opts.postJson ?? defaultPostJson;
+  const countBusUnread = opts.countBusUnread ?? (() => defaultCountBusUnread(aiSessionsDir));
   const sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
 
   const state = loadWatchdogState(stateFile);
@@ -427,6 +490,9 @@ export async function runWatchdogPass(opts = {}) {
     }
 
     state.services[key] = svcState;
+    if (local.up && typeof local.latency_ms === "number" && Number.isFinite(local.latency_ms)) {
+      svcState.latencies = [...(svcState.latencies ?? []), Math.round(local.latency_ms)].slice(-MAX_LATENCY_SAMPLES);
+    }
     const status = !local.up ? "down" : (tunnel.unconfigured || tunnel.up) ? "up" : "degraded";
     const endpoint = {
       status,
@@ -442,23 +508,25 @@ export async function runWatchdogPass(opts = {}) {
       const detail = sanitizeMessage(failReason, 200);
       if (detail) endpoint.detail = detail;
     }
-    return endpoint;
+    return { endpoint, body: local.body ?? null };
   }
 
-  const bridgeInfo = await checkHttpService(
+  const bridgeRes = await checkHttpService(
     "bridge",
     "Astral Bridge",
     `http://127.0.0.1:${bridgeEnv.ASTRAL_BRIDGE_PORT || 8788}/health`,
     "astral-bridge",
     bridgeEnv.ASTRAL_BRIDGE_PUBLIC_HOST || null,
   );
-  const routerInfo = await checkHttpService(
+  const routerRes = await checkHttpService(
     "router",
     "Astral Router",
     `http://127.0.0.1:${routerEnv.ASTRAL_ROUTER_PORT || 8791}/health`,
     "astral-router",
     routerEnv.ASTRAL_ROUTER_PUBLIC_HOST || null,
   );
+  const bridgeInfo = bridgeRes.endpoint;
+  const routerInfo = routerRes.endpoint;
 
   // Cortex status, Scheduled Task inspection & audit run on 15-min cadence (or first run / unhealthy)
   // so 60-second ticks perform ONLY lightweight in-process HTTP fetch() probes (0 child processes).
@@ -473,6 +541,44 @@ export async function runWatchdogPass(opts = {}) {
   const cortexStatus = needPeriodicCheck ? runCortex(["status"]) : state.last_cortex_status;
   if (needPeriodicCheck && cortexStatus) {
     state.last_cortex_status = cortexStatus;
+  }
+
+  // Recover any stale dead-PID lock files across ingest-watch and Cortex ledger
+  const locksRecovered = [];
+  if (needPeriodicCheck) {
+    if (recoverStaleLock(join(stateDir, "ingest-watch.lock"), nowMs)) {
+      locksRecovered.push("ingest-watch.lock");
+    }
+    const ledgerLock = opts.ledgerLockPath ?? join(cortexStatus?.home_dir ?? join(aiSessionsDir, "cortex-home"), "ledger", ".append.lock");
+    if (recoverStaleLock(ledgerLock, nowMs)) {
+      locksRecovered.push("ledger/.append.lock");
+    }
+  }
+
+  // Automated SQLite maintenance: daily or when WAL >= 32 MB
+  const dbPath = opts.cortexDbPath ?? cortexStatus?.index_path ?? state.last_maintain?.db_path ?? null;
+  let currentWalBytes = state.last_maintain?.wal_bytes_after ?? state.last_maintain?.wal_bytes ?? 0;
+  if (dbPath && existsSync(`${dbPath}-wal`)) {
+    try { currentWalBytes = statSync(`${dbPath}-wal`).size; } catch { /* ignore */ }
+  }
+  const needMaintain =
+    Boolean(opts.forceMaintenance)
+    || !state.last_maintain_ms
+    || (nowMs - (state.last_maintain_ms ?? 0) >= MAINTENANCE_INTERVAL_MS)
+    || currentWalBytes >= WAL_THRESHOLD_BYTES;
+  let maintain = state.last_maintain ?? null;
+  if (needMaintain) {
+    const mArgs = currentWalBytes >= WAL_THRESHOLD_BYTES || opts.forceMaintenance ? ["maintain", "--force"] : ["maintain"];
+    const freshMaintain = runCortex(mArgs);
+    if (freshMaintain) {
+      maintain = freshMaintain;
+      state.last_maintain = freshMaintain;
+      state.last_maintain_ms = nowMs;
+      if (freshMaintain.quick_check && freshMaintain.quick_check.ok === false) {
+        transitions.push({ service: "cortex", from: "up", to: "down", message: "Cortex SQLite quick_check failed" });
+        recordIncident("cortex", "critical", "Cortex SQLite quick_check failed", "open");
+      }
+    }
   }
 
   const ingestTask = needPeriodicCheck ? inspectTask("Astral Cortex Ingest Watch") : (state.last_ingest_task ?? {});
@@ -522,7 +628,8 @@ export async function runWatchdogPass(opts = {}) {
   }
   state.accuracy_ok = accuracyOk;
 
-  const cortexUp = Boolean(cortexStatus) && Boolean(audit?.chains_valid ?? true);
+  const quickCheckOk = maintain?.quick_check?.ok ?? true;
+  const cortexUp = Boolean(cortexStatus) && Boolean(audit?.chains_valid ?? true) && Boolean(quickCheckOk);
   const ingestStatus = !cortexUp ? "down" : (!accuracyOk || ingestTaskBad ? "degraded" : "up");
 
   const overall =
@@ -571,11 +678,44 @@ export async function runWatchdogPass(opts = {}) {
   };
   enforceSnapshotSize(snapshot);
 
-  // Persist state & telemetry snapshots
+  // Persist state & telemetry snapshots (strict 1.0.0 snapshot for Memoria; extended diagnostics local-only)
   saveWatchdogState(stateFile, state);
   mkdirSync(stateDir, { recursive: true });
   writeFileSync(latestFile, JSON.stringify(snapshot, null, 2) + "\n", "utf8");
   appendRotatedJsonl(jsonlFile, snapshot);
+
+  const busUnread = await countBusUnread();
+  const localDiagnostics = {
+    reported_at: nowIso,
+    node: snapshot.node,
+    overall: snapshot.overall,
+    latency_stats: {
+      bridge: {
+        p50_ms: percentile(state.services.bridge?.latencies, 50),
+        p95_ms: percentile(state.services.bridge?.latencies, 95),
+        samples: (state.services.bridge?.latencies ?? []).length,
+      },
+      router: {
+        p50_ms: percentile(state.services.router?.latencies, 50),
+        p95_ms: percentile(state.services.router?.latencies, 95),
+        samples: (state.services.router?.latencies ?? []).length,
+      },
+    },
+    cortex_db: maintain
+      ? {
+          db_bytes: toCount(maintain.db_bytes),
+          wal_bytes: toCount(maintain.wal_bytes_after ?? maintain.wal_bytes),
+          quick_check_ok: Boolean(maintain.quick_check?.ok ?? true),
+          wal_checkpointed: Boolean(maintain.wal_checkpointed ?? maintain.checkpoint),
+          artifact_count: toCount(maintain.artifacts_count ?? maintain.artifact_count),
+          last_maintain_at: state.last_maintain_ms ? new Date(state.last_maintain_ms).toISOString() : null,
+        }
+      : null,
+    bridge_router_proxy: bridgeRes.body?.router_proxy ?? null,
+    bus_unread: toCount(busUnread),
+    locks_recovered: locksRecovered,
+  };
+  writeFileSync(localDiagFile, JSON.stringify(localDiagnostics, null, 2) + "\n", "utf8");
 
   // Alerts on transitions ONLY (zero spam while unchanged)
   for (const tr of transitions) {
@@ -604,7 +744,7 @@ export async function runWatchdogPass(opts = {}) {
     });
   }
 
-  return { snapshot, transitions, pushed };
+  return { snapshot, localDiagnostics, transitions, pushed };
 }
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);

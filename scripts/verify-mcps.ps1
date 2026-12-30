@@ -13,7 +13,16 @@ $rows = foreach ($srv in $registry.servers) {
     try {
       $r = Invoke-WebRequest -UseBasicParsing -Uri $srv.healthUrl -TimeoutSec 3
       $health = "HTTP $($r.StatusCode)"
-      if ($r.StatusCode -ne 200) { $failures += "$($srv.id) returned HTTP $($r.StatusCode)" }
+      if ($r.StatusCode -ne 200) {
+        $failures += "$($srv.id) returned HTTP $($r.StatusCode)"
+      } elseif ($srv.id -eq 'astral-bridge') {
+        $bj = $r.Content | ConvertFrom-Json
+        if ($null -eq $bj.router_proxy) {
+          $failures += "astral-bridge /health missing router_proxy status"
+        } else {
+          $health = "HTTP 200 (router_proxy=ready)"
+        }
+      }
     } catch {
       $health = "ERR: $($_.Exception.Message)"
       $failures += "$($srv.id) health check failed: $($_.Exception.Message)"
@@ -73,6 +82,35 @@ if (Test-Path $cortexCliPath) {
   } else {
     $auditObj = $auditRaw | ConvertFrom-Json
     Write-Host "[OK] cortex audit: accuracy_ok=$($auditObj.accuracy_ok), tracked=$($auditObj.files_tracked), subagents=$($auditObj.subagents_tracked), issues=$($auditObj.issues.Count)"
+  }
+  $maintRaw = & node $cortexCliPath maintain
+  if ($LASTEXITCODE -ne 0) {
+    $failures += "cortex maintain reported SQLite integrity failure"
+  } else {
+    $maintObj = $maintRaw | ConvertFrom-Json
+    $walB = if ($null -ne $maintObj.wal_bytes_after) { $maintObj.wal_bytes_after } else { $maintObj.wal_bytes }
+    $artC = if ($null -ne $maintObj.artifacts_count) { $maintObj.artifacts_count } else { $maintObj.artifact_count }
+    Write-Host "[OK] cortex maintain: quick_check=$($maintObj.quick_check.ok), db=$([math]::Round($maintObj.db_bytes / 1MB, 1))MB, wal=$([math]::Round($walB / 1KB, 1))KB, artifacts=$artC"
+  }
+  $engineUrl = "file:///$($astralRoot.Path.Replace('\','/'))/cortex/dist/src/engine.js"
+  $mcpfsScript = "import { CortexEngine } from '$engineUrl'; const e = new CortexEngine(); try { const r = e.policy.readResource({ client_id: 'verify', tier: 'read' }, 'cortex://projects'); if (!r.ok || !r.data) process.exit(2); const p = JSON.parse(r.data.text); if (!Array.isArray(p.projects)) process.exit(3); console.log('projects=' + p.projects.length); } finally { e.close(); }"
+  $mcpfsCheck = & node --input-type=module -e $mcpfsScript
+  if ($LASTEXITCODE -ne 0) {
+    $failures += "MCPFS cortex://projects resource check failed"
+  } else {
+    Write-Host "[OK] MCPFS cortex://projects readable ($mcpfsCheck)"
+  }
+}
+
+$routerDirPath = Join-Path $astralRoot 'router'
+if (Test-Path (Join-Path $routerDirPath 'src\math\verifyMath.ts')) {
+  $mathMod = "$($routerDirPath.Replace('\','/'))/src/math/verifyMath.ts"
+  $mathScript = "import { verifyMath } from '$mathMod'; const r = verifyMath({ expression: 'sqrt(9) + 2^3', expected: 11, convert: { value: 1000, from: 'mm', to: 'm' } }); if (!r.ok || r.computed !== 11 || r.conversion?.converted !== 1) process.exit(2); console.log('ok computed=' + r.computed + ' conv=' + r.conversion.converted + r.conversion.to);"
+  $mathOut = & bun -e $mathScript
+  if ($LASTEXITCODE -ne 0) {
+    $failures += "router verify_math self-test failed"
+  } else {
+    Write-Host "[OK] router verify_math self-test ($mathOut)"
   }
 }
 
@@ -135,7 +173,7 @@ foreach ($cw in ($cloudHealthUrls | Sort-Object -Unique)) {
 }
 
 Write-Host "=== 3. Public-Repo Tracked-File Safety Audit ==="
-$forbiddenPathRe = '(^|/)(ai-sessions/|ingest-cursors\.json|cloudflared.*\.yml|\.env(\.|$))|\.(jsonl|bak-[0-9T-]+)$'
+$forbiddenPathRe = '(^|/)(ai-sessions/|ingest-cursors\.json|cloudflared.*\.yml|\.env(\.(?!example$)|$))|\.(jsonl|bak-[0-9T-]+)$'
 $forbiddenPatterns = @('[A-Za-z]:\\Users\\(?!<user>|example|runner|test)[A-Za-z0-9._-]+')
 if ($env:ASTRAL_AUDIT_EXTRA_TERMS) {
   foreach ($term in ($env:ASTRAL_AUDIT_EXTRA_TERMS -split ';')) {

@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { acquireWatchdogLock, releaseWatchdogLock, runWatchdogPass, sanitizeMessage } from "./astral-watchdog.mjs";
+import { acquireWatchdogLock, recoverStaleLock, releaseWatchdogLock, runWatchdogPass, sanitizeMessage } from "./astral-watchdog.mjs";
 
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})$/;
 const SOURCE_RE = /^[a-z0-9-]{1,32}$/;
@@ -133,12 +133,23 @@ describe("Astral Telemetry Watchdog", () => {
             return bridgeTunnelUp ? { up: true, latency_ms: 14 } : { up: false, latency_ms: 0, reason: "HTTP 530" };
           }
           if (url.includes("8788")) {
-            return bridgeUp ? { up: true, latency_ms: 8 } : { up: false, latency_ms: 0, reason: "ECONNREFUSED" };
+            return bridgeUp
+              ? { up: true, latency_ms: 8, body: { name: "astral-bridge", router_proxy: { router_connected: true, cortex_connected: true } } }
+              : { up: false, latency_ms: 0, reason: "ECONNREFUSED" };
           }
-          return routerUp ? { up: true, latency_ms: 6 } : { up: false, latency_ms: 0, reason: "ECONNREFUSED" };
+          return routerUp ? { up: true, latency_ms: 6, body: { name: "astral-router" } } : { up: false, latency_ms: 0, reason: "ECONNREFUSED" };
         },
         runCortex: (cmd) => {
           if (cmd[0] === "status") return { counts: { total: 42 }, reading_off: false, writing_off: true };
+          if (cmd[0] === "maintain") {
+            return {
+              db_bytes: 1_048_576,
+              wal_bytes: 4096,
+              wal_checkpointed: false,
+              quick_check: { ok: true, detail: "ok" },
+              artifact_count: 3,
+            };
+          }
           return {
             accuracy_ok: true,
             chains_valid: true,
@@ -285,6 +296,31 @@ describe("Astral Telemetry Watchdog", () => {
       releaseWatchdogLock(lockPath);
       assert.equal(acquireWatchdogLock(lockPath), true);
       releaseWatchdogLock(lockPath);
+
+      // 12. Local extended diagnostics written separately without bloating Memoria 1.0.0 snapshot
+      const localDiag = JSON.parse(readFileSync(join(dir, "telemetry-local.json"), "utf8"));
+      assert.equal(localDiag.cortex_db.quick_check_ok, true);
+      assert.equal(localDiag.cortex_db.artifact_count, 3);
+      assert.equal(localDiag.bridge_router_proxy.router_connected, true);
+      assert.equal(localDiag.latency_stats.bridge.p50_ms, 8);
+      assert.equal(localDiag.latency_stats.router.p95_ms, 6);
+
+      // 13. Dead-PID stale lock recovery (plain PID and JSON) + failed quick_check raises critical cortex incident
+      const deadLock = join(dir, ".append.lock");
+      writeFileSync(deadLock, JSON.stringify({ pid: 999999 }), "utf8");
+      assert.equal(recoverStaleLock(deadLock), true);
+      const pBadDb = await runWatchdogPass({
+        ...baseOpts(t0 + 15 * 60_000),
+        forceMaintenance: true,
+        runCortex: (cmd) => {
+          if (cmd[0] === "maintain") return { db_bytes: 100, wal_bytes: 50, quick_check: { ok: false, detail: "corrupt" }, artifact_count: 0 };
+          if (cmd[0] === "status") return { counts: { total: 42 }, reading_off: false, writing_off: false };
+          return { accuracy_ok: true, chains_valid: true, engrams_total: 42, engrams_kept: 2, engrams_saved: 40, files_tracked: 5, subagents_tracked: 2, parse_errors_24h: 0, by_source: {}, issues: [] };
+        },
+      });
+      assertValidSnapshot(pBadDb.snapshot);
+      assert.equal(pBadDb.snapshot.services.cortex.status, "down");
+      assert.ok(pBadDb.snapshot.incidents.some((i) => i.service === "cortex" && i.severity === "critical"));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

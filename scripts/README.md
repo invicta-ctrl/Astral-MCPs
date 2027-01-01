@@ -11,5 +11,5 @@ index: false
 - Never hardcode personal user paths, domains, or tokens into tracked scripts.
 
 ## For Astral System
-- Owns the 15-min ingest/digest/sync-cloud loop, idle/WAL learner, `< 2 KB` shadow meta-loop, and 60s heartbeat.
+- Owns the 15-min ingest/digest/sync-cloud loop, idle/WAL learner, `< 2 KB` shadow meta-loop, 60s heartbeat, and a 20s beat to Memoria (`sendBeat`) so Core notices within about a minute that the PC went off.
 - Verify edits via `node --test scripts/astral-watchdog.test.mjs` and `verify-mcps.ps1`.

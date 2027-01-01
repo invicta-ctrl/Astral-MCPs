@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
+  BEAT_MAX_AGE_MS,
+  BEAT_SEC,
   EMERGENCY_WAL_BYTES,
   EXPLORATION_RATE,
   HALF_LIFE_DAYS,
@@ -22,6 +24,7 @@ import {
   recoverStaleLock,
   releaseWatchdogLock,
   runWatchdogPass,
+  sendBeat,
   sanitizeMessage,
   updateSelfLearningState,
   writeHeartbeat,
@@ -876,6 +879,35 @@ describe("Astral Telemetry Watchdog", () => {
       assert.equal(passDoc.layers.bridge.breaker.cortex.p95LatencyMs, 420);
       assert.equal(passDoc.layers.bridge.breaker.cortex.adaptiveGain, -0.15);
       assert.equal(passDoc.layers.bridge.breaker.cortex.earlyWarning, true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("repeats the last snapshot between passes, says how often, and keeps quiet once it is old or missing", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "beat-"));
+    try {
+      const sent = [];
+      const postJson = async (url, body, headers) => { sent.push({ url, body, headers }); return true; };
+      const envCfg = { MEMORIA_WORKER_URL: "https://memoria.example/", ASTRAL_TELEMETRY_TOKEN: "made-up" };
+      const nowMs = Date.parse("2027-01-01T08:00:00Z");
+      assert.equal(await sendBeat({ stateDir: dir, envCfg, postJson, nowMs }), false);
+
+      const snapshot = { schema_version: "1.0.0", reported_at: new Date(nowMs).toISOString() };
+      writeFileSync(join(dir, "telemetry-latest.json"), JSON.stringify(snapshot));
+      assert.equal(await sendBeat({ stateDir: dir, envCfg, postJson, nowMs: nowMs + 20_000 }), true);
+      assert.deepEqual(sent, [{
+        url: "https://memoria.example/api/desktop/telemetry",
+        body: snapshot,
+        headers: { "X-Telemetry-Token": "made-up", "X-Telemetry-Every": String(BEAT_SEC) },
+      }]);
+
+      // Back from sleep: what was true before it is not said again.
+      assert.equal(await sendBeat({ stateDir: dir, envCfg, postJson, nowMs: nowMs + BEAT_MAX_AGE_MS + 1 }), false);
+      assert.equal(await sendBeat({ stateDir: dir, envCfg: {}, postJson, nowMs }), false);
+      // No internet: no throw.
+      assert.equal(await sendBeat({ stateDir: dir, envCfg, postJson: async () => { throw new Error("offline"); }, nowMs }), false);
+      assert.equal(sent.length, 1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

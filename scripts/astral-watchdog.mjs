@@ -431,6 +431,34 @@ async function defaultPostJson(url, body, headers = {}) {
   }
 }
 
+/** How often Memoria hears that this PC is on, between the full passes. */
+export const BEAT_SEC = 20;
+/** A snapshot older than this may no longer be true (a hung pass, or a PC just back from sleep), so it is not repeated. */
+export const BEAT_MAX_AGE_MS = 5 * 60 * 1000;
+
+/** Sends a snapshot to Memoria. `beatSec` tells Memoria how soon to expect the next one; without it Memoria waits 3 minutes. */
+async function pushToMemoria(envCfg, postJson, snapshot, beatSec) {
+  const memoriaUrl = (envCfg.MEMORIA_WORKER_URL || process.env.MEMORIA_WORKER_URL || "").replace(/\/+$/, "");
+  const telemetryToken = envCfg.ASTRAL_TELEMETRY_TOKEN || process.env.ASTRAL_TELEMETRY_TOKEN || "";
+  if (!memoriaUrl || !telemetryToken) return false;
+  return postJson(`${memoriaUrl}/api/desktop/telemetry`, snapshot, {
+    "X-Telemetry-Token": telemetryToken,
+    ...(beatSec ? { "X-Telemetry-Every": String(beatSec) } : {}),
+  });
+}
+
+/** Repeats the last snapshot, so that Memoria notices within a minute when this PC goes off. Never throws. */
+export async function sendBeat({ stateDir, envCfg, postJson = defaultPostJson, nowMs = Date.now() }) {
+  try {
+    const snapshot = JSON.parse(readFileSync(join(stateDir, "telemetry-latest.json"), "utf8"));
+    const ageMs = nowMs - Date.parse(snapshot.reported_at);
+    if (!(ageMs >= -60_000 && ageMs <= BEAT_MAX_AGE_MS)) return false;
+    return await pushToMemoria(envCfg ?? parseEnvFile(join(stateDir, "watchdog.env")), postJson, snapshot, BEAT_SEC);
+  } catch {
+    return false;
+  }
+}
+
 function pruneWindow(timestamps, nowMs, windowMs) {
   return (timestamps ?? []).filter((t) => typeof t === "number" && nowMs - t >= 0 && nowMs - t < windowMs);
 }
@@ -1424,14 +1452,7 @@ export async function runWatchdogPass(opts = {}) {
   }
 
   // Live push to Memoria Core (fail-safe: network errors never crash watchdog)
-  const memoriaUrl = (envCfg.MEMORIA_WORKER_URL || process.env.MEMORIA_WORKER_URL || "").replace(/\/+$/, "");
-  const telemetryToken = envCfg.ASTRAL_TELEMETRY_TOKEN || process.env.ASTRAL_TELEMETRY_TOKEN || "";
-  let pushed = false;
-  if (memoriaUrl && telemetryToken) {
-    pushed = await postJson(`${memoriaUrl}/api/desktop/telemetry`, snapshot, {
-      "X-Telemetry-Token": telemetryToken,
-    });
-  }
+  const pushed = await pushToMemoria(envCfg, postJson, snapshot, opts.beatSec);
 
   if (opts.heartbeatPath) {
     writeHeartbeat(opts.heartbeatPath, {
@@ -1485,6 +1506,12 @@ if (isMain) {
         } catch { /* never crash on transient fs error */ }
       };
       touchHb();
+      let beating = false;
+      setInterval(() => {
+        if (beating) return;
+        beating = true;
+        void sendBeat({ stateDir }).finally(() => { beating = false; });
+      }, BEAT_SEC * 1000);
 
       while (true) {
         const tickNow = Date.now();
@@ -1508,6 +1535,7 @@ if (isMain) {
             maintainResultMs: maintainMsToApply,
             heartbeatPath,
             intervalSec,
+            beatSec: BEAT_SEC,
           });
           lastIngestTs = res.state.last_ingest_cycle?.last_run_ms ?? lastIngestTs;
           lastMaintainTs = res.state.last_maintain_ms ?? lastMaintainTs;
